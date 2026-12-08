@@ -1,0 +1,56 @@
+{
+  "sampleName": "shared-c1c4",
+  "note": "贯通样例：条款编号与文字对齐总设计 v1.0 第 486–489 行的 C1–C4，供 A/B/D/E 共用。手工写成，不是起草者产物；没有 ApprovalRecord；条款只写 checkIds、不写可选投影 checkId（总负责人 2026-12-07 裁定 7）——C1 至 C3 的配方编号待回填，C4 按契约为空数组。goalId 沿用 csv-export，与 E 的 DeliveryTrialSubmission 样例一致。文件里的 expect 是样例自带的预期标注，不是契约字段，E 侧不需要读取它。",
+  "card": {
+    "goalId": "csv-export",
+    "version": 1,
+    "repoPath": "D:/work/task-board",
+    "goalBranch": "goal/csv-export",
+    "userPrompt": "把现在的任务列表导成 CSV，加上中英文表头。空数据的时候只输出表头，不要报错。原来的 6 列顺序和字段值都不要动。Excel 打开导出的 CSV，中文表头不能乱码。",
+    "nonGoals": ["不改任务列表的筛选与排序功能", "不做定时自动导出"],
+    "autoIntegrateInGoalBranch": true,
+    "budgetMicros": 8000000,
+    "deadlineUtc": "2026-12-05T12:00:00Z",
+    "clauses": [
+      {
+        "clauseId": "C1",
+        "sourceQuote": "加上中英文表头",
+        "kind": "new",
+        "description": "有数据时输出中英文表头。表头占首行，每个列名同时写中文和英文；列名与现有 6 列一一对应。",
+        "ownerItemId": "W1",
+        "checkIds": []
+      },
+      {
+        "clauseId": "C2",
+        "sourceQuote": "空数据的时候只输出表头",
+        "kind": "new",
+        "description": "空数据时只输出表头，退出码为 0。任务数为 0 时导出文件只有表头这一行，没有数据行，不报错。",
+        "ownerItemId": "W2",
+        "checkIds": []
+      },
+      {
+        "clauseId": "C3",
+        "sourceQuote": "原来的 6 列顺序和字段值都不要动",
+        "kind": "keep",
+        "description": "原有 6 列顺序和字段值不变。导出列顺序与现有界面表格一致，6 列不得增删、换位或改值。",
+        "ownerItemId": "W2",
+        "checkIds": []
+      },
+      {
+        "clauseId": "C4",
+        "sourceQuote": "Excel 打开导出的 CSV，中文表头不能乱码",
+        "kind": "manual",
+        "description": "用 Excel 打开导出的 CSV，中文表头不乱码。怎么做：用 Excel 打开导出的 CSV。该看到：中文表头显示正常。失败是什么样：出现乱码方块或问号。",
+        "ownerItemId": "delivery",
+        "checkIds": []
+      }
+    ]
+  },
+  "approval": null,
+  "tombstones": [],
+  "expect": {
+    "coverage": "accept",
+    "approval": "accept",
+    "invalidated": []
+  }
+}
