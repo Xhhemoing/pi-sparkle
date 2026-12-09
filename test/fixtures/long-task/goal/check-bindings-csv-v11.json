@@ -1,0 +1,12 @@
+{
+  "C1": [
+    { "recipeId": "check-c1-header", "verifierVersion": "1.0.0", "visibleToWorker": true }
+  ],
+  "C2": [
+    { "recipeId": "check-c2-empty", "verifierVersion": "1.0.0", "visibleToWorker": true }
+  ],
+  "C3": [
+    { "recipeId": "check-c3-keep-columns", "verifierVersion": "1.0.0", "visibleToWorker": true },
+    { "recipeId": "check-c3-keep-hidden", "verifierVersion": "1.0.0", "visibleToWorker": false }
+  ]
+}

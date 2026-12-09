@@ -1,0 +1,65 @@
+{
+  "sampleName": "revised",
+  "note": "改版版：同一 goalId、version 2。用户改口两处——空数据改为直接报错（C2 字节有变，证据失效），确认框不要了（C5 删除，写墓碑，编号永不复用）。C1/C3/C4 字节未动，证据继续有效。",
+  "previousVersion": 1,
+  "card": {
+    "goalId": "csv-export",
+    "version": 2,
+    "repoPath": "D:/work/task-board",
+    "goalBranch": "goal/csv-export",
+    "userPrompt": "把现在的任务列表导成 CSV，加上中英文表头。空数据的时候直接报错。原来的 6 列顺序不要动。Excel 打开不能乱码。",
+    "nonGoals": ["不改任务列表的筛选与排序功能", "不做定时自动导出"],
+    "autoIntegrateInGoalBranch": true,
+    "budgetMicros": 8000000,
+    "deadlineUtc": "2026-12-05T12:00:00Z",
+    "clauses": [
+      {
+        "clauseId": "C1",
+        "sourceQuote": "加上中英文表头",
+        "kind": "new",
+        "description": "表头只有一行，每个列名在同一格里同时写中文和英文；列名与现有 6 列一一对应。",
+        "ownerItemId": "W1",
+        "checkIds": []
+      },
+      {
+        "clauseId": "C2",
+        "sourceQuote": "空数据的时候直接报错",
+        "kind": "new",
+        "description": "任务数为 0 时直接报错并提示「没有可导出的任务」，不再输出空表头。",
+        "ownerItemId": "W2",
+        "checkIds": []
+      },
+      {
+        "clauseId": "C3",
+        "sourceQuote": "原来的 6 列顺序不要动",
+        "kind": "keep",
+        "description": "导出列顺序与现有界面表格一致，6 列不得增删或换位。",
+        "ownerItemId": "W2",
+        "checkIds": []
+      },
+      {
+        "clauseId": "C4",
+        "sourceQuote": "Excel 打开不能乱码",
+        "kind": "manual",
+        "description": "怎么做：用 Excel 打开导出的 CSV。该看到：中文不乱码、多行文本不断行。失败是什么样：出现乱码方块或问号。",
+        "ownerItemId": "delivery",
+        "checkIds": []
+      }
+    ]
+  },
+  "approval": null,
+  "tombstones": [
+    {
+      "clauseId": "C5",
+      "retiredInVersion": 2,
+      "reason": "用户改口：导出前不再需要确认框"
+    }
+  ],
+  "expect": {
+    "coverage": "accept",
+    "approval": "n/a",
+    "invalidated": ["C2"],
+    "removed": ["C5"],
+    "unchanged": ["C1", "C3", "C4"]
+  }
+}

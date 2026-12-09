@@ -1,0 +1,56 @@
+{
+  "sampleName": "shared-c1c4-v11",
+  "note": "v1.1 贯通样例，当前联调现行版：条款编号与文字对齐总设计 v1.0 第 486–489 行的 C1–C4，配方取自 CSV_DEMO_V1（src/long-task/contracts/index.ts:310-323），联调期来源是 C 的 CSV_DEMO_CHECK_RECIPES，生产期对接宿主/D 的 acceptance[] 注册表（总负责人 2026-12-07 裁定 4）。条款只写 checkIds，不写可选投影 checkId（裁定 7）；C3 的隐藏配方 check-c3-keep-hidden 也在 checkIds 里，可见性只留在绑定记录的 visibleToWorker。repoPath 是占位路径，联调时由宿主换成隔离临时 Git 仓路径。手工写成，不是起草者产物；没有 ApprovalRecord。文件里的 expect 是样例自带的预期标注，不是契约字段，E 侧不需要读取它。",
+  "card": {
+    "goalId": "csv-export",
+    "version": 1,
+    "repoPath": "D:/work/task-board",
+    "goalBranch": "goal/csv-export",
+    "userPrompt": "给订单 CSV 导出加上中英文表头，没数据时别报错而是只输出表头；注意原来的列顺序千万别乱。",
+    "nonGoals": [],
+    "autoIntegrateInGoalBranch": true,
+    "budgetMicros": 5000000,
+    "deadlineUtc": "2026-12-06T12:00:00.000Z",
+    "clauses": [
+      {
+        "clauseId": "C1",
+        "sourceQuote": "给订单 CSV 导出加上中英文表头",
+        "kind": "new",
+        "description": "有数据时首行输出指定表头。",
+        "ownerItemId": "W1",
+        "checkIds": ["check-c1-header"]
+      },
+      {
+        "clauseId": "C2",
+        "sourceQuote": "没数据时别报错而是只输出表头",
+        "kind": "new",
+        "description": "空数组输入返回仅含表头的 1 行，退出码 0。",
+        "ownerItemId": "W2",
+        "checkIds": ["check-c2-empty"]
+      },
+      {
+        "clauseId": "C3",
+        "sourceQuote": "注意原来的列顺序千万别乱",
+        "kind": "keep",
+        "description": "原有 6 列的顺序与字段值不变。",
+        "ownerItemId": "delivery",
+        "checkIds": ["check-c3-keep-columns", "check-c3-keep-hidden"]
+      },
+      {
+        "clauseId": "C4",
+        "sourceQuote": "中英文表头",
+        "kind": "manual",
+        "description": "用 Excel 打开中文表头不乱码。",
+        "ownerItemId": "delivery",
+        "checkIds": []
+      }
+    ]
+  },
+  "approval": null,
+  "tombstones": [],
+  "expect": {
+    "coverage": "accept",
+    "approval": "accept",
+    "invalidated": []
+  }
+}
