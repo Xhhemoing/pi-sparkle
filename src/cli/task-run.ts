@@ -3,12 +3,15 @@ import path from "node:path";
 import { createInterface } from "node:readline";
 import { parseArgs, types } from "node:util";
 import { loadProvidersConfig } from "../config/providers-config.js";
-import { TaskSpecSession, type TaskExecutionProjection } from "../development/task-session.js";
+import { TaskSpecSession, type TaskApplyProjection, type TaskDiscardProjection, type TaskExecutionProjection } from "../development/task-session.js";
+import type { DevelopmentTaskSpec } from "../development/task-spec.js";
 import { DomainValidationError } from "../domain/errors.js";
 import { ApplyPreconditionRefusal } from "../native/apply.js";
+import type { NativeWriteExecutorFactory } from "../native/write-session.js";
 import { developmentPiTools } from "../pi-adapter/development-tools.js";
 import { createConfiguredPiExecutor } from "../pi-adapter/runtime.js";
 import { createInvocationSink } from "../telemetry/invocation-log.js";
+import { ProtocolChildExecutor } from "../testing/fake-executor.js";
 import { CLI_EXIT, cliFail } from "./errors.js";
 import { resolveCliPiExecutorOptions } from "./executor-factory.js";
 import { readTaskSpecFile } from "./task-spec.js";
@@ -38,20 +41,155 @@ function required(value: string | undefined, name: string): string {
   if (value === undefined || value.trim() === "" || value.includes("\0")) throw new DomainValidationError(`${name} is required`);
   return value;
 }
-async function decision(io: Io, signal: AbortSignal): Promise<"apply" | "discard" | "retain"> {
+async function decision(io: Io, signal: AbortSignal, input: NodeJS.ReadableStream = process.stdin): Promise<"apply" | "discard" | "retain"> {
   signal.throwIfAborted();
-  io.stderr("Candidate review: enter apply, discard or retain (EOF retains): ");
-  const reader = createInterface({ input: process.stdin, terminal: false, signal });
+  io.stderr("Candidate review: enter apply, discard or retain (empty line or EOF retains): ");
+  const reader = createInterface({ input, terminal: false, signal });
   try {
     for await (const line of reader) {
       signal.throwIfAborted();
-      const selected = line.trim();
-      if (selected === "apply" || selected === "discard" || selected === "retain") return selected;
-      throw new DomainValidationError("review requires apply, discard or retain; candidate retained");
+      const selected = line.trim().toLowerCase();
+      if (selected === "" || selected === "retain") return "retain";
+      if (selected === "apply" || selected === "discard") return selected;
+      io.stderr("Invalid choice; enter apply, discard or retain (empty line or EOF retains): ");
     }
     signal.throwIfAborted();
     return "retain";
   } finally { reader.close(); }
+}
+
+export interface ExecuteTaskSpecRunInput {
+  readonly commandName: string;
+  readonly spec: DevelopmentTaskSpec;
+  readonly sourceRepo: string;
+  readonly stateRoot: string;
+  readonly executorMode: "pi" | "fake";
+  readonly review: boolean;
+  readonly json: boolean;
+  readonly quietHuman?: boolean;
+  readonly reviewInput?: NodeJS.ReadableStream;
+  readonly io: Io;
+  readonly signal?: AbortSignal;
+  /** Trusted per-call host authority; never a public CLI or TaskSpec setting. */
+  readonly modelSelection?: { readonly selection: TaskModelSelection; readonly authority: TaskModelSelectionAuthority };
+  /** Bind materialized resources to the exact candidate revision before constructing Pi. */
+  readonly expectedSourceRevision?: string;
+  /** Observe the retained candidate immediately after run settlement, before --review disposal. */
+  readonly onExecutionObserved?: (execution: TaskExecutionProjection) => void | Promise<void>;
+}
+
+export interface ExecuteTaskSpecRunOutcome {
+  readonly exitCode: number;
+  readonly execution?: TaskExecutionProjection;
+  readonly reviewDecision?: "apply" | "discard" | "retain";
+  readonly reviewAction?: TaskApplyProjection | TaskDiscardProjection;
+  readonly failureMessage?: string;
+}
+
+/** Shared single-process TaskSpec execution for `task run` and `go` (candidates remain isolated unless explicitly applied in review). */
+export async function executeTaskSpecRun(input: ExecuteTaskSpecRunInput): Promise<ExecuteTaskSpecRunOutcome> {
+  let stage = "configuration";
+  let session: TaskSpecSession | undefined;
+  let result: TaskExecutionProjection | undefined;
+  let reviewDecision: "apply" | "discard" | "retain" | undefined;
+  let reviewAction: TaskApplyProjection | TaskDiscardProjection | undefined;
+  const { io, sourceRepo, stateRoot, spec } = input;
+  const pendingWrites = new Set<Promise<void>>();
+  const interrupted = new AbortController();
+  const signal = input.signal === undefined ? interrupted.signal : AbortSignal.any([interrupted.signal, input.signal]);
+  const stop = () => interrupted.abort(new Error("host interrupted TaskSpec execution"));
+  process.on("SIGINT", stop); process.on("SIGTERM", stop);
+  try {
+    const expectedSourceRevision = input.expectedSourceRevision;
+    if (expectedSourceRevision !== undefined && (typeof expectedSourceRevision !== "string" || !/^[0-9a-f]{40}$/.test(expectedSourceRevision))) {
+      throw new DomainValidationError("expected source revision must be an exact lowercase Git revision");
+    }
+    const binding = input.modelSelection;
+    let modelSelection: { selection: TaskModelSelection; authority: TaskModelSelectionAuthority } | undefined;
+    if (binding !== undefined) {
+      if (binding === null || typeof binding !== "object" || types.isProxy(binding) || Array.isArray(binding) ||
+          (Object.getPrototypeOf(binding) !== Object.prototype && Object.getPrototypeOf(binding) !== null) ||
+          Reflect.ownKeys(binding).length !== 2 || Reflect.ownKeys(binding).some(key => key !== "selection" && key !== "authority")) {
+        throw new DomainValidationError("task model selection requires only a host selection and authority");
+      }
+      const selection = Object.getOwnPropertyDescriptor(binding, "selection"), authority = Object.getOwnPropertyDescriptor(binding, "authority");
+      if (selection === undefined || authority === undefined || !("value" in selection) || !("value" in authority)) {
+        throw new DomainValidationError("task model selection requires own data fields");
+      }
+      modelSelection = { selection: parseTaskModelSelection(selection.value), authority: parseTaskModelSelectionAuthority(authority.value) };
+    }
+    let executorFactory: NativeWriteExecutorFactory;
+    if (input.executorMode === "fake") {
+      if (modelSelection !== undefined) throw new DomainValidationError("task model selection requires --executor pi");
+      executorFactory = async context => {
+        if (expectedSourceRevision !== undefined && context.sourceRevision !== expectedSourceRevision) {
+          throw new DomainValidationError("task source revision does not match the host resource binding");
+        }
+        return new ProtocolChildExecutor();
+      };
+    } else {
+      const config = await loadProvidersConfig(stateRoot);
+      const options = modelSelection === undefined ? resolveCliPiExecutorOptions({ stateRoot, config, env: process.env })
+        : resolveTaskModelSelectionOptions({ stateRoot, config, env: process.env, ...modelSelection });
+      const sink = createInvocationSink(stateRoot, { onDrop: () => io.stderr("warning: model invocation telemetry unavailable; inspect private task evidence\n") });
+      executorFactory = async context => {
+        const cost = context.executionCostBudget;
+        if (expectedSourceRevision !== undefined && context.sourceRevision !== expectedSourceRevision) {
+          throw new DomainValidationError("task source revision does not match the host resource binding");
+        }
+        const executor = await createConfiguredPiExecutor({ ...options, tools: developmentPiTools(context.tools), stopAfterTaskResult: true,
+          onInvocation: invocation => { context.onInvocation(invocation); pendingWrites.add(sink(invocation)); },
+          ...(cost === undefined ? {} : { strictReferenceBudget: true as const, onExecutionCost: cost.onExecutionCost,
+            referenceBudgetAdmission: cost.assertDispatchAllowed }) });
+        cost?.bindExecutor(executor);
+        return executor;
+      };
+    }
+    session = new TaskSpecSession({ stateRoot });
+    stage = "execute";
+    result = await session.run({ sourceRepo, spec, signal, executorFactory });
+    if (input.onExecutionObserved !== undefined) {
+      await input.onExecutionObserved(result);
+    }
+    if (input.json) io.stdout(`${JSON.stringify(result)}\n`);
+    else if (!input.quietHuman) io.stdout(`TaskSpec ${result.accepted ? "accepted" : "refused"}: ${result.runId}\nHost evidence: ${result.artifactPath}\nCandidate retained: ${result.candidatePath}\nEffects settled: ${result.effectsSettled}\n`);
+    signal.throwIfAborted();
+    if (input.review && result.accepted) {
+      stage = "review";
+      reviewDecision = await decision(io, signal, input.reviewInput);
+      if (reviewDecision !== "retain") {
+        stage = reviewDecision;
+        reviewAction = reviewDecision === "apply" ? await session.apply(result.runId, signal) : await session.discard(result.runId, signal);
+        if (input.json) io.stdout(`${JSON.stringify(reviewAction)}\n`);
+        else if (!input.quietHuman) io.stdout(`TaskSpec ${reviewAction.status}: ${reviewAction.runId}\nCandidate: ${reviewAction.candidatePath}\n`);
+      } else if (!input.json && !input.quietHuman) io.stdout("Candidate retained.\n");
+    }
+    if (!result.accepted) {
+      const failureMessage = result.refusal?.message ?? "TaskSpec execution unavailable or refused; private diagnostics remain in host evidence";
+      const exitCode = cliFail(io, { command: input.commandName, stage: "execute", message: failureMessage,
+        runId: result.runId, next: result.refusal?.next ?? `inspect private evidence at ${result.artifactPath}; do not retry unresolved effects` });
+      return { exitCode, execution: result, ...(reviewDecision === undefined ? {} : { reviewDecision }),
+        ...(reviewAction === undefined ? {} : { reviewAction }), failureMessage };
+    }
+    return { exitCode: CLI_EXIT.ok, execution: result, ...(reviewDecision === undefined ? {} : { reviewDecision }),
+      ...(reviewAction === undefined ? {} : { reviewAction }) };
+  } catch (error) {
+    // Exceptions after execution begins may carry raw trusted checker output;
+    // apply precondition refusals precede any checker run.
+    const privateStage = (stage === "execute" || stage === "apply" || stage === "discard") && !(error instanceof ApplyPreconditionRefusal);
+    const failureMessage = privateStage ? "TaskSpec operation refused or interrupted; candidate and private evidence require inspection" : error instanceof Error ? error.message : String(error);
+    const exitCode = cliFail(io, { command: input.commandName, stage,
+      message: failureMessage,
+      ...(result === undefined ? {} : { runId: result.runId }),
+      next: result === undefined ? "review the TaskSpec and private state; reconcile any unsettled effects before retrying"
+        : `inspect private evidence at ${result.artifactPath}; candidate ${result.candidatePath}; do not replay unresolved effects` });
+    return { exitCode, ...(result === undefined ? {} : { execution: result }),
+      ...(reviewDecision === undefined ? {} : { reviewDecision }),
+      ...(reviewAction === undefined ? {} : { reviewAction }), failureMessage };
+  } finally {
+    try { await session?.shutdown(); }
+    finally { await Promise.allSettled([...pendingWrites]); process.removeListener("SIGINT", stop); process.removeListener("SIGTERM", stop); }
+  }
 }
 
 /** User-only single-process execution. Serialized results never restore lifecycle authority. */
@@ -68,12 +206,6 @@ export async function taskRunCommand(args: string[], io: Io, runtime: {
       next: "retain private evidence for reconciliation; top-level resume supports existing supervised/flowchart runs and ordinary checkpoint rebuilding only" });
   }
   let stage = "parse-args";
-  let session: TaskSpecSession | undefined, result: TaskExecutionProjection | undefined;
-  const pendingWrites = new Set<Promise<void>>();
-  const interrupted = new AbortController();
-  const signal = runtime.signal === undefined ? interrupted.signal : AbortSignal.any([interrupted.signal, runtime.signal]);
-  const stop = () => interrupted.abort(new Error("host interrupted TaskSpec execution"));
-  process.on("SIGINT", stop); process.on("SIGTERM", stop);
   try {
     const { values, positionals } = parseArgs({ args: args.slice(1), allowPositionals: true, strict: true,
       options: { project: { type: "string" }, "state-root": { type: "string" }, executor: { type: "string" },
@@ -84,72 +216,25 @@ export async function taskRunCommand(args: string[], io: Io, runtime: {
     const file = path.resolve(required(positionals[0], "TaskSpec file"));
     const sourceRepo = path.resolve(required(values.project, "--project"));
     const stateRoot = path.resolve(values["state-root"] === undefined ? path.join(homedir(), ".pi-sparkle") : required(values["state-root"], "--state-root"));
-    stage = "validation"; signal.throwIfAborted();
+    stage = "validation"; runtime.signal?.throwIfAborted();
     const spec = await readTaskSpecFile(file);
-    stage = "configuration";
-    const expectedSourceRevision = runtime.expectedSourceRevision;
-    if (expectedSourceRevision !== undefined && (typeof expectedSourceRevision !== "string" || !/^[0-9a-f]{40}$/.test(expectedSourceRevision))) {
-      throw new DomainValidationError("expected source revision must be an exact lowercase Git revision");
-    }
-    const binding = runtime.modelSelection;
-    let modelSelection: { selection: TaskModelSelection; authority: TaskModelSelectionAuthority } | undefined;
-    if (binding !== undefined) {
-      if (binding === null || typeof binding !== "object" || types.isProxy(binding) || Array.isArray(binding) ||
-          (Object.getPrototypeOf(binding) !== Object.prototype && Object.getPrototypeOf(binding) !== null) ||
-          Reflect.ownKeys(binding).length !== 2 || Reflect.ownKeys(binding).some(key => key !== "selection" && key !== "authority")) {
-        throw new DomainValidationError("task model selection requires only a host selection and authority");
-      }
-      const selection = Object.getOwnPropertyDescriptor(binding, "selection"), authority = Object.getOwnPropertyDescriptor(binding, "authority");
-      if (selection === undefined || authority === undefined || !("value" in selection) || !("value" in authority)) {
-        throw new DomainValidationError("task model selection requires own data fields");
-      }
-      modelSelection = { selection: parseTaskModelSelection(selection.value), authority: parseTaskModelSelectionAuthority(authority.value) };
-    }
-    const config = await loadProvidersConfig(stateRoot);
-    const options = modelSelection === undefined ? resolveCliPiExecutorOptions({ stateRoot, config, env: process.env })
-      : resolveTaskModelSelectionOptions({ stateRoot, config, env: process.env, ...modelSelection });
-    const sink = createInvocationSink(stateRoot, { onDrop: () => io.stderr("warning: model invocation telemetry unavailable; inspect private task evidence\n") });
-    session = new TaskSpecSession({ stateRoot });
-    stage = "execute";
-    result = await session.run({ sourceRepo, spec, signal, executorFactory: async context => {
-      const cost = context.executionCostBudget;
-      if (expectedSourceRevision !== undefined && context.sourceRevision !== expectedSourceRevision) {
-        throw new DomainValidationError("task source revision does not match the host resource binding");
-      }
-      const executor = await createConfiguredPiExecutor({ ...options, tools: developmentPiTools(context.tools), stopAfterTaskResult: true,
-        onInvocation: invocation => { context.onInvocation(invocation); pendingWrites.add(sink(invocation)); },
-        ...(cost === undefined ? {} : { strictReferenceBudget: true as const, onExecutionCost: cost.onExecutionCost,
-          referenceBudgetAdmission: cost.assertDispatchAllowed }) });
-      cost?.bindExecutor(executor);
-      return executor;
-    } });
-    if (values.json) io.stdout(`${JSON.stringify(result)}\n`);
-    else io.stdout(`TaskSpec ${result.accepted ? "accepted" : "refused"}: ${result.runId}\nHost evidence: ${result.artifactPath}\nCandidate retained: ${result.candidatePath}\nEffects settled: ${result.effectsSettled}\n`);
-    signal.throwIfAborted();
-    if (values.review) {
-      stage = "review";
-      const selected = await decision(io, signal);
-      if (selected !== "retain") {
-        stage = selected;
-        const action = selected === "apply" ? await session.apply(result.runId, signal) : await session.discard(result.runId, signal);
-        if (values.json) io.stdout(`${JSON.stringify(action)}\n`);
-        else io.stdout(`TaskSpec ${action.status}: ${action.runId}\nCandidate: ${action.candidatePath}\n`);
-      } else if (!values.json) io.stdout("Candidate retained.\n");
-    }
-    if (!result.accepted) return cliFail(io, { command: "task run", stage: "execute", message: result.refusal?.message ?? "TaskSpec execution unavailable or refused; private diagnostics remain in host evidence",
-      runId: result.runId, next: result.refusal?.next ?? `inspect private evidence at ${result.artifactPath}; do not retry unresolved effects` });
-    return CLI_EXIT.ok;
+    const outcome = await executeTaskSpecRun({
+      commandName: "task run",
+      spec,
+      sourceRepo,
+      stateRoot,
+      executorMode: "pi",
+      review: values.review === true,
+      json: values.json === true,
+      io,
+      ...(runtime.signal === undefined ? {} : { signal: runtime.signal }),
+      ...(runtime.modelSelection === undefined ? {} : { modelSelection: runtime.modelSelection }),
+      ...(runtime.expectedSourceRevision === undefined ? {} : { expectedSourceRevision: runtime.expectedSourceRevision })
+    });
+    return outcome.exitCode;
   } catch (error) {
-    // Exceptions after execution begins may carry raw trusted checker output;
-    // apply precondition refusals precede any checker run.
-    const privateStage = (stage === "execute" || stage === "apply" || stage === "discard") && !(error instanceof ApplyPreconditionRefusal);
     return cliFail(io, { command: "task run", stage,
-      message: privateStage ? "TaskSpec operation refused or interrupted; candidate and private evidence require inspection" : error instanceof Error ? error.message : String(error),
-      ...(result === undefined ? {} : { runId: result.runId }),
-      next: result === undefined ? "review the TaskSpec and private state; reconcile any unsettled effects before retrying"
-        : `inspect private evidence at ${result.artifactPath}; candidate ${result.candidatePath}; do not replay unresolved effects` });
-  } finally {
-    try { await session?.shutdown(); }
-    finally { await Promise.allSettled([...pendingWrites]); process.removeListener("SIGINT", stop); process.removeListener("SIGTERM", stop); }
+      message: error instanceof Error ? error.message : String(error),
+      next: "review the TaskSpec and private state; reconcile any unsettled effects before retrying" });
   }
 }

@@ -18,7 +18,7 @@ import {
 } from "../privacy/retention.js";
 import { CATALOG_OBSERVED_CORRUPT_CODE } from "../routing/catalog-observed.js";
 import { pathToFileURL, fileURLToPath } from "node:url";
-import { readFileSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
 import type { CostGateEvent } from "../pi-adapter/pi-executor.js";
 import { createAgentProfileRegistry, defaultAgentProfiles } from "../agents/registry.js";
@@ -198,6 +198,8 @@ Usage:
   pi-sparkle list [--runs | --episodes] [--status <RunStatus>] [--state-root <dir>] [--json]
   pi-sparkle init [--dir <path>] [--force] [--json]
   pi-sparkle init --task [--dir <path>] [--force] [--json]
+  pi-sparkle go "<objective>" [--mode fast|thorough] [--review] [--project <dir>] [--executor pi|fake] [--state-root <dir>] [--dry-run] [--json]
+  pi-sparkle morning [--state-root <dir>] [--project <dir>] [--limit 10] [--json]
   pi-sparkle preflight <task.json> --project <path> [--state-root <dir>] [--json]
   pi-sparkle task verdict --artifact <existing.json> [--apply-record <existing.json>] --json|--markdown
   pi-sparkle task run <task.json|yaml> --project <path> --executor pi [--state-root <dir>] [--review] [--json]
@@ -2361,6 +2363,14 @@ export async function main(argv: string[], io: CliIo = defaultIo, runtime?: CliR
         const { taskSpecPreflightCommand } = await import("./task-spec.js");
         return await taskSpecPreflightCommand(rest, io, commandRuntime.signal === undefined ? {} : { signal: commandRuntime.signal });
       }
+      case "go": {
+        const { goCommand } = await import("./go-morning.js");
+        return await goCommand(rest, io, commandRuntime.signal === undefined ? {} : { signal: commandRuntime.signal });
+      }
+      case "morning": {
+        const { morningCommand } = await import("./go-morning.js");
+        return await morningCommand(rest, io);
+      }
       case "inspect":
         return await inspectCommand(rest, io);
       case "task": {
@@ -2461,8 +2471,22 @@ export async function main(argv: string[], io: CliIo = defaultIo, runtime?: CliR
   }
 }
 
-// Entry point when run as a script.
-if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href) {
+function isCliEntrypoint(argv1: string | undefined): boolean {
+  if (argv1 === undefined) return false;
+  if (import.meta.url === pathToFileURL(argv1).href) return true;
+  try {
+    const selfPath = realpathSync(fileURLToPath(import.meta.url));
+    const entryPath = realpathSync(argv1);
+    return process.platform === "win32"
+      ? selfPath.toLowerCase() === entryPath.toLowerCase()
+      : selfPath === entryPath;
+  } catch {
+    return false;
+  }
+}
+
+// Entry point when run as a script (including via global symlink/shim).
+if (isCliEntrypoint(process.argv[1])) {
   // A closed downstream pipe (e.g. `pi-sparkle inspect --json | head`) should
   // end the process quietly instead of crashing with an unhandled EPIPE.
   process.stdout.on("error", (error: NodeJS.ErrnoException) => {
