@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { accessSync, constants, existsSync, lstatSync, readdirSync, realpathSync, statSync } from "node:fs";
-import { lstat, readFile, readdir } from "node:fs/promises";
+import { lstat, mkdir, readFile, readdir, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import { parseArgs } from "node:util";
@@ -68,12 +68,14 @@ export interface MorningLogEntry {
   readonly runId: string | null;
   readonly candidateId: string | null;
   readonly candidatePath: string | null;
+  readonly sourceRevision?: string | null;
   readonly applyHint: string;
   readonly discardHint: string;
   readonly actionHint: string;
 }
 
 export const MORNING_LOG_FILENAME = "morning-log.jsonl";
+export const MORNING_HTML_FILENAME = "morning-report.html";
 
 export const GO_USAGE = `pi-sparkle go — one-sentence TaskSpec auto-detection and isolated candidate run
 
@@ -97,14 +99,17 @@ Options:
   --json                  Emit structured JSON lines.
 `;
 
-export const MORNING_USAGE = `pi-sparkle morning — concise human digest of recent isolated go tasks
+export const MORNING_USAGE = `pi-sparkle morning — concise human digest and one-step apply/discard for isolated go tasks
 
 Usage:
   pi-sparkle morning [--state-root <dir>] [--project <dir>] [--limit 10] [--json]
+  pi-sparkle morning --html [--html-out <file>] [--state-root <dir>] [--project <dir>] [--limit 10]
+  pi-sparkle morning --apply <1..N|candidateId|runId> [--state-root <dir>] [--project <dir>] [--json]
+  pi-sparkle morning --discard <1..N|candidateId|runId> [--state-root <dir>] [--project <dir>] [--json]
 
 Reads <state-root>/morning-log.jsonl and prints recent tasks (at most 3 lines per
 item: status badge, one-sentence objective, check result and one-step apply/discard
-instructions). Source files remain untouched until you explicitly apply a candidate.
+instructions). Source files remain untouched until you explicitly run --apply.
 `;
 
 const MAX_MANIFEST_BYTES = 64 * 1024;
@@ -954,6 +959,7 @@ export function buildMorningEntry(input: {
     runId: execution?.runId ?? null,
     candidateId,
     candidatePath,
+    sourceRevision,
     applyHint,
     discardHint,
     actionHint
@@ -1238,6 +1244,162 @@ export function renderMorningEntryLines(entry: MorningLogEntry): string {
   return `${line1}\n${line2}\n${line3}\n`;
 }
 
+function escapeHtml(text: string): string {
+  return text
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+function isSettledForCandidate(entries: readonly MorningLogEntry[], target: MorningLogEntry): boolean {
+  if (target.candidateId === null && target.runId === null) return false;
+  const idx = entries.indexOf(target);
+  for (let i = idx + 1; i < entries.length; i++) {
+    const newer = entries[i]!;
+    const sameCandidate = target.candidateId !== null && newer.candidateId === target.candidateId;
+    const sameRun = target.runId !== null && newer.runId === target.runId;
+    if ((sameCandidate || sameRun) && (newer.status === "applied" || newer.status === "discarded")) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function selectMorningEntry(recent: readonly MorningLogEntry[], selector: string): MorningLogEntry {
+  const trimmed = selector.trim();
+  if (trimmed === "") fail("selector must be a 1-based index, candidateId, or runId");
+  if (/^\d+$/.test(trimmed)) {
+    const index = Number(trimmed);
+    if (!Number.isSafeInteger(index) || index < 1 || index > recent.length) {
+      fail(`index ${trimmed} out of range (1..${recent.length})`);
+    }
+    return recent[index - 1]!;
+  }
+  const matched = recent.find(entry => entry.candidateId === trimmed || entry.runId === trimmed);
+  if (matched === undefined) {
+    fail(`no matching morning entry found for "${singleLineText(trimmed, 80)}"`);
+  }
+  return matched;
+}
+
+function extractBaseRevision(entry: MorningLogEntry): string {
+  if (typeof entry.sourceRevision === "string" && /^[0-9a-f]{7,64}$/i.test(entry.sourceRevision)) {
+    return entry.sourceRevision;
+  }
+  const match = /\bdiff\s+([0-9a-f]{7,64}|HEAD)\s+--binary\b/i.exec(entry.applyHint);
+  return match?.[1] ?? "HEAD";
+}
+
+function removeWorktreeIfPresent(project: string, candidatePath: string | null): boolean {
+  if (candidatePath === null || !existsSync(candidatePath)) return false;
+  const rmRes = spawnSync("git", ["-C", project, "worktree", "remove", "--force", candidatePath], {
+    encoding: "utf8",
+    windowsHide: true,
+    timeout: 20_000
+  });
+  return rmRes.status === 0;
+}
+
+export function renderMorningHtml(entries: readonly MorningLogEntry[], options: { readonly generatedAt?: string } = {}): string {
+  const generatedAt = options.generatedAt ?? new Date().toISOString();
+  const counts = { total: entries.length, pending: 0, applied: 0, failed: 0 };
+  for (const entry of entries) {
+    const cleaned = entry.status === "accepted" && entry.candidatePath !== null && !existsSync(entry.candidatePath);
+    if (entry.status === "accepted" && !cleaned) counts.pending++;
+    else if (entry.status === "applied") counts.applied++;
+    else if (entry.status === "refused" || entry.status === "failed") counts.failed++;
+  }
+
+  const cards = entries.length === 0
+    ? '<div class="empty">暂无任务记录。运行 <code>pi-sparkle go "修复登录超时并补单测"</code> 即可生成隔离候选任务。</div>'
+    : entries.map((entry, idx) => {
+        const cleaned = entry.status === "accepted" && entry.candidatePath !== null && !existsSync(entry.candidatePath);
+        const badge = cleaned ? "[已清理]" : statusBadge(entry.status);
+        const tone = cleaned
+          ? "muted"
+          : entry.status === "accepted"
+            ? "warn"
+            : entry.status === "applied"
+              ? "ok"
+              : entry.status === "refused" || entry.status === "failed"
+                ? "err"
+                : "muted";
+        const selector = entry.candidateId ?? entry.runId ?? String(idx + 1);
+        const filesHtml = (entry.changedPaths ?? []).slice(0, 6)
+          .map(p => `<span class="chip">${escapeHtml(p)}</span>`)
+          .join("");
+        const checksHtml = (entry.checks ?? [])
+          .map(c => `<span class="chip mono">${escapeHtml(c)}</span>`)
+          .join("");
+        const actionsHtml = entry.status === "accepted" && !cleaned && entry.modifiedFiles > 0
+          ? `<div class="cmd-row"><code>pi-sparkle morning --apply ${escapeHtml(selector)}</code><code>pi-sparkle morning --discard ${escapeHtml(selector)}</code></div>`
+          : `<div class="hint">${escapeHtml(cleaned ? "候选目录已清理，无需操作" : entry.actionHint)}</div>`;
+        return [
+          `<article class="card">`,
+          `  <div class="card-head"><span class="badge ${tone}">${escapeHtml(badge)}</span><span class="meta">#${idx + 1} · ${escapeHtml(formatShortTime(entry.timestamp))} · ${escapeHtml(entry.projectName)}</span></div>`,
+          `  <h2>${escapeHtml(singleLineText(entry.objective, 180))}</h2>`,
+          `  <p class="summary">${escapeHtml(cleaned ? "独立校验通过（候选目录已清理）" : entry.verdictSummary)} · 改动 <strong>${entry.modifiedFiles}</strong> 个文件</p>`,
+          filesHtml === "" ? "" : `  <div class="chips">${filesHtml}</div>`,
+          checksHtml === "" ? "" : `  <div class="chips">${checksHtml}</div>`,
+          `  ${actionsHtml}`,
+          `</article>`
+        ].filter(Boolean).join("\n");
+      }).join("\n");
+
+  return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>pi-sparkle 晨报卡</title>
+<style>
+  :root { color-scheme: light dark; --bg: #faf8f5; --card: #ffffff; --fg: #1b1917; --muted: #6b655e; --border: #e5e0d8; --ok: #15803d; --warn: #b45309; --err: #b91c1c; --code: #f3efe8; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #141312; --card: #1d1b19; --fg: #f3efe8; --muted: #a8a095; --border: #2e2a26; --ok: #4ade80; --warn: #fbbf24; --err: #f87171; --code: #262320; } }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--fg); padding: 24px 16px; line-height: 1.5; }
+  .wrap { max-width: 820px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
+  header { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 8px; }
+  h1 { font-size: 18px; }
+  .stamp { font-size: 12px; color: var(--muted); }
+  .kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+  .kpi { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 12px; }
+  .kpi-l { font-size: 11px; color: var(--muted); }
+  .kpi-v { font-size: 22px; font-weight: 700; margin-top: 2px; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; display: flex; flex-direction: column; gap: 8px; }
+  .card-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .badge { font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 999px; border: 1px solid currentColor; }
+  .badge.ok { color: var(--ok); } .badge.warn { color: var(--warn); } .badge.err { color: var(--err); } .badge.muted { color: var(--muted); }
+  .meta { font-size: 12px; color: var(--muted); }
+  h2 { font-size: 14px; font-weight: 600; }
+  .summary { font-size: 12.5px; color: var(--muted); }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .chip { font-size: 11px; padding: 2px 7px; border-radius: 6px; background: var(--code); border: 1px solid var(--border); }
+  .mono { font-family: ui-monospace, SFMono-Regular, monospace; }
+  .cmd-row { display: flex; flex-wrap: wrap; gap: 8px; }
+  code { font-family: ui-monospace, SFMono-Regular, monospace; font-size: 11.5px; background: var(--code); padding: 4px 8px; border-radius: 6px; }
+  .hint { font-size: 11.5px; color: var(--muted); word-break: break-all; }
+  .empty { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 20px; font-size: 13px; color: var(--muted); }
+  @media (max-width: 560px) { .kpis { grid-template-columns: repeat(2, 1fr); } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header><h1>pi-sparkle 晨报卡</h1><span class="stamp">生成于 ${escapeHtml(formatShortTime(generatedAt))}</span></header>
+  <section class="kpis">
+    <div class="kpi"><div class="kpi-l">展示任务</div><div class="kpi-v">${counts.total}</div></div>
+    <div class="kpi"><div class="kpi-l">待确认应用</div><div class="kpi-v" style="color:var(--warn)">${counts.pending}</div></div>
+    <div class="kpi"><div class="kpi-l">已应用</div><div class="kpi-v" style="color:var(--ok)">${counts.applied}</div></div>
+    <div class="kpi"><div class="kpi-l">未通过</div><div class="kpi-v" style="color:var(--err)">${counts.failed}</div></div>
+  </section>
+  ${cards}
+</div>
+</body>
+</html>
+`;
+}
+
 export async function morningCommand(args: string[], io: GoMorningIo): Promise<number> {
   let stage = "parse-args";
   try {
@@ -1250,6 +1412,10 @@ export async function morningCommand(args: string[], io: GoMorningIo): Promise<n
         "state-root": { type: "string" },
         project: { type: "string" },
         limit: { type: "string" },
+        apply: { type: "string" },
+        discard: { type: "string" },
+        html: { type: "boolean" },
+        "html-out": { type: "string" },
         json: { type: "boolean" },
         help: { type: "boolean", short: "h" }
       }
@@ -1258,6 +1424,9 @@ export async function morningCommand(args: string[], io: GoMorningIo): Promise<n
     if (values.help) {
       io.stdout(MORNING_USAGE);
       return CLI_EXIT.ok;
+    }
+    if (values.apply !== undefined && values.discard !== undefined) {
+      fail("--apply and --discard cannot be used together");
     }
     const stateRoot = path.resolve(
       values["state-root"] === undefined
@@ -1284,16 +1453,168 @@ export async function morningCommand(args: string[], io: GoMorningIo): Promise<n
     const recent = filtered.slice(-limit).reverse();
     const logPath = morningLogPath(stateRoot);
 
+    if (values.apply !== undefined) {
+      stage = "apply";
+      const target = selectMorningEntry(recent, values.apply);
+      if (target.status !== "accepted") {
+        fail(`entry "${target.candidateId ?? target.objective}" has status "${target.status}" and cannot be applied`);
+      }
+      if (isSettledForCandidate(allEntries, target)) {
+        fail(`candidate "${target.candidateId ?? target.runId}" has already been applied or discarded`);
+      }
+      if (target.modifiedFiles <= 0) {
+        fail("candidate has 0 modified files; nothing to apply");
+      }
+      if (target.candidatePath === null || !existsSync(target.candidatePath)) {
+        fail("candidate worktree directory no longer exists");
+      }
+      const candidateDir = physicalDirectoryWithoutLinks(target.candidatePath);
+      const projectDir = physicalDirectoryWithoutLinks(target.project);
+      const dirtyCheck = spawnSync("git", ["-C", projectDir, "status", "--porcelain=v1", "--untracked-files=all"], {
+        encoding: "utf8",
+        windowsHide: true,
+        timeout: 15_000
+      });
+      if (dirtyCheck.status !== 0) {
+        fail(`failed to inspect target repository: ${dirtyCheck.stderr.trim() || "git status failed"}`);
+      }
+      if (dirtyCheck.stdout.trim() !== "") {
+        fail("target repository has uncommitted changes; commit or stash them before running morning --apply");
+      }
+
+      const baseRev = extractBaseRevision(target);
+      const patchFile = path.join(stateRoot, `${target.runId ?? target.candidateId ?? "candidate"}.apply.patch`);
+      await mkdir(stateRoot, { recursive: true });
+      try {
+        const addIntent = spawnSync("git", ["-C", candidateDir, "add", "-N", "."], {
+          encoding: "utf8",
+          windowsHide: true,
+          timeout: 15_000
+        });
+        if (addIntent.status !== 0) {
+          fail(`git add -N failed in candidate: ${addIntent.stderr.trim()}`);
+        }
+        const diffRes = spawnSync("git", ["-C", candidateDir, "diff", baseRev, "--binary", "--output", patchFile], {
+          encoding: "utf8",
+          windowsHide: true,
+          timeout: 20_000
+        });
+        if (diffRes.status !== 0) {
+          fail(`git diff failed in candidate: ${diffRes.stderr.trim()}`);
+        }
+        const checkRes = spawnSync("git", ["-C", projectDir, "apply", "--check", patchFile], {
+          encoding: "utf8",
+          windowsHide: true,
+          timeout: 20_000
+        });
+        if (checkRes.status !== 0) {
+          fail(`patch check failed cleanly (source untouched): ${checkRes.stderr.trim()}`);
+        }
+        const applyRes = spawnSync("git", ["-C", projectDir, "apply", patchFile], {
+          encoding: "utf8",
+          windowsHide: true,
+          timeout: 20_000
+        });
+        if (applyRes.status !== 0) {
+          fail(`git apply failed: ${applyRes.stderr.trim()}`);
+        }
+      } finally {
+        await unlink(patchFile).catch(() => {});
+      }
+
+      const removedWorktree = removeWorktreeIfPresent(projectDir, candidateDir);
+      const settledEntry: MorningLogEntry = Object.freeze({
+        ...target,
+        timestamp: new Date().toISOString(),
+        status: "applied",
+        verdictSummary: "独立校验通过，已通过 morning --apply 一键应用",
+        candidatePath: removedWorktree ? null : target.candidatePath,
+        applyHint: "已应用到项目源码",
+        discardHint: removedWorktree ? "候选目录已清理" : target.discardHint,
+        actionHint: "改动已写入项目源码，无需重复 apply"
+      });
+      await appendMorningLogEntry(stateRoot, settledEntry);
+
+      if (values.json === true) {
+        io.stdout(`${JSON.stringify({
+          type: "MORNING_APPLIED",
+          project: projectDir,
+          candidateId: target.candidateId,
+          runId: target.runId,
+          modifiedFiles: target.modifiedFiles,
+          changedPaths: target.changedPaths,
+          removedWorktree,
+          entry: settledEntry
+        })}\n`);
+      } else {
+        io.stdout(`[已应用] ${target.projectName} — ${singleLineText(target.objective, 120)}（写入 ${target.modifiedFiles} 个文件${removedWorktree ? "，候选目录已清理" : ""}）\n`);
+      }
+      return CLI_EXIT.ok;
+    }
+
+    if (values.discard !== undefined) {
+      stage = "discard";
+      const target = selectMorningEntry(recent, values.discard);
+      if (target.status === "applied" || target.status === "discarded" || isSettledForCandidate(allEntries, target)) {
+        fail(`candidate "${target.candidateId ?? target.runId ?? target.objective}" is already settled`);
+      }
+      const removedWorktree = removeWorktreeIfPresent(target.project, target.candidatePath);
+      const settledEntry: MorningLogEntry = Object.freeze({
+        ...target,
+        timestamp: new Date().toISOString(),
+        status: "discarded",
+        verdictSummary: "候选改动已通过 morning --discard 显式丢弃（源码未变）",
+        candidatePath: null,
+        applyHint: "候选已丢弃，不可 apply",
+        discardHint: "候选目录已清理",
+        actionHint: `候选已丢弃；如需重跑可执行 pi-sparkle go ${safeQuotedObjective(target.objective)}`
+      });
+      await appendMorningLogEntry(stateRoot, settledEntry);
+
+      if (values.json === true) {
+        io.stdout(`${JSON.stringify({
+          type: "MORNING_DISCARDED",
+          project: target.project,
+          candidateId: target.candidateId,
+          runId: target.runId,
+          removedWorktree,
+          entry: settledEntry
+        })}\n`);
+      } else {
+        io.stdout(`[已丢弃] ${target.projectName} — ${singleLineText(target.objective, 120)}（源码未变${removedWorktree ? "，候选目录已清理" : ""}）\n`);
+      }
+      return CLI_EXIT.ok;
+    }
+
+    const wantHtml = values.html === true || values["html-out"] !== undefined;
+    let htmlPath: string | undefined;
+    if (wantHtml) {
+      stage = "render-html";
+      htmlPath = path.resolve(
+        values["html-out"] !== undefined
+          ? requiredPath(values["html-out"], "--html-out")
+          : path.join(stateRoot, MORNING_HTML_FILENAME)
+      );
+      await mkdir(path.dirname(htmlPath), { recursive: true });
+      await writeFile(htmlPath, renderMorningHtml(recent), "utf8");
+    }
+
     if (values.json === true) {
       io.stdout(`${JSON.stringify({
         type: "MORNING_REPORT",
         stateRoot,
         logPath,
+        ...(htmlPath === undefined ? {} : { htmlPath }),
         totalMatched: filtered.length,
         limit,
         entries: recent,
         ...(recent.length === 0 ? { exampleCommand: 'pi-sparkle go "修复登录超时并补单测"' } : {})
       })}\n`);
+      return CLI_EXIT.ok;
+    }
+
+    if (htmlPath !== undefined) {
+      io.stdout(`晨报 HTML 已生成：${htmlPath}（共 ${recent.length} 条记录）\n`);
       return CLI_EXIT.ok;
     }
 

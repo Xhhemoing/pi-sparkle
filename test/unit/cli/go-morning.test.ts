@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { access, appendFile, link, lstat, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { access, appendFile, link, lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -565,4 +565,123 @@ test("go and morning reject invalid flags cleanly", async () => {
   const badLimit = capture();
   assert.equal(await main(["morning", "--limit", "0"], badLimit.io), 1);
   assert.match(badLimit.stderr(), /--limit must be an integer/);
+
+  const bothActions = capture();
+  assert.equal(await main(["morning", "--apply", "1", "--discard", "1"], bothActions.io), 1);
+  assert.match(bothActions.stderr(), /--apply and --discard cannot be used together/);
+});
+
+test("morning --html renders escaped self-contained report and --apply/--discard manage real candidate worktrees", async () => {
+  await withTempGitRepo(
+    {
+      "package.json": JSON.stringify({ name: "morning-apply-demo", scripts: { test: "node --test" } }),
+      "src/app.js": "export const value = 1;\n"
+    },
+    async ({ root, repo, stateRoot }) => {
+      const baseRev = spawnSync("git", ["-C", repo, "rev-parse", "HEAD"], { encoding: "utf8", windowsHide: true }).stdout.trim();
+      const candApply = path.join(stateRoot, "candidates", "cand_apply_01");
+      const candDiscard = path.join(stateRoot, "candidates", "cand_discard_02");
+      await mkdir(path.dirname(candApply), { recursive: true });
+      git(repo, ["worktree", "add", "--detach", candApply, baseRev]);
+      git(repo, ["worktree", "add", "--detach", candDiscard, baseRev]);
+
+      // Mutate candidate 1 (modify tracked + add untracked UTF-8 file)
+      await writeFile(path.join(candApply, "src/app.js"), "export const value = 42;\n", "utf8");
+      await writeFile(path.join(candApply, "src/extra.js"), 'export const note = "你好晨报";\n', "utf8");
+
+      const entryApply: MorningLogEntry = {
+        schemaVersion: 1,
+        timestamp: "2026-12-09T02:00:00.000Z",
+        project: repo,
+        projectName: "morning-apply-demo",
+        objective: '修复 <script>alert("xss")</script> 边界',
+        mode: "fast",
+        executor: "pi",
+        status: "accepted",
+        verdictSummary: "独立校验通过（候选隔离保留，待你确认）",
+        checks: ["node --test"],
+        modifiedFiles: 2,
+        changedPaths: ["src/app.js", "src/extra.js"],
+        runId: "run_apply_01",
+        candidateId: "cand_apply_01",
+        candidatePath: candApply,
+        sourceRevision: baseRev,
+        applyHint: `git -C "${candApply}" diff ${baseRev} --binary`,
+        discardHint: `git -C "${repo}" worktree remove --force "${candApply}"`,
+        actionHint: "pi-sparkle morning --apply cand_apply_01"
+      };
+      const entryDiscard: MorningLogEntry = {
+        ...entryApply,
+        timestamp: "2026-12-09T02:05:00.000Z",
+        objective: "实验性重构（准备丢弃）",
+        runId: "run_discard_02",
+        candidateId: "cand_discard_02",
+        candidatePath: candDiscard,
+        modifiedFiles: 1,
+        changedPaths: ["src/app.js"]
+      };
+      await appendMorningLogEntry(stateRoot, entryApply);
+      await appendMorningLogEntry(stateRoot, entryDiscard);
+
+      // 1. Generate --html report and verify HTML escaping + 1-step apply/discard commands
+      const htmlPath = path.join(root, "digest.html");
+      const htmlOut = capture();
+      assert.equal(
+        await main(["morning", "--state-root", stateRoot, "--html-out", htmlPath], htmlOut.io),
+        0,
+        htmlOut.stderr()
+      );
+      assert.match(htmlOut.stdout(), /晨报 HTML 已生成/);
+      const htmlText = await readFile(htmlPath, "utf8");
+      assert.doesNotMatch(htmlText, /<script>alert/);
+      assert.match(htmlText, /&lt;script&gt;alert/);
+      assert.match(htmlText, /pi-sparkle morning --apply cand_apply_01/);
+      assert.match(htmlText, /pi-sparkle morning --discard cand_discard_02/);
+
+      // 2. Discard candidate 2 by candidateId (source untouched, worktree removed)
+      const discardOut = capture();
+      assert.equal(
+        await main(["morning", "--state-root", stateRoot, "--discard", "cand_discard_02", "--json"], discardOut.io),
+        0,
+        discardOut.stderr()
+      );
+      const discarded = JSON.parse(discardOut.stdout()) as { type: string; removedWorktree: boolean };
+      assert.equal(discarded.type, "MORNING_DISCARDED");
+      assert.equal(discarded.removedWorktree, true);
+      await assert.rejects(access(candDiscard), { code: "ENOENT" });
+
+      // 3. Refuse --apply if target repo is dirty
+      await writeFile(path.join(repo, "DIRTY.tmp"), "uncommitted\n", "utf8");
+      const dirtyApply = capture();
+      assert.equal(
+        await main(["morning", "--state-root", stateRoot, "--apply", "cand_apply_01"], dirtyApply.io),
+        1
+      );
+      assert.match(dirtyApply.stderr(), /uncommitted changes/i);
+      await rm(path.join(repo, "DIRTY.tmp"));
+
+      // 4. Apply candidate 1 cleanly and verify both tracked + untracked files landed and worktree cleaned
+      const applyOut = capture();
+      assert.equal(
+        await main(["morning", "--state-root", stateRoot, "--apply", "cand_apply_01", "--json"], applyOut.io),
+        0,
+        applyOut.stderr()
+      );
+      const applied = JSON.parse(applyOut.stdout()) as { type: string; removedWorktree: boolean; modifiedFiles: number };
+      assert.equal(applied.type, "MORNING_APPLIED");
+      assert.equal(applied.removedWorktree, true);
+      assert.equal(applied.modifiedFiles, 2);
+      assert.equal(await readFile(path.join(repo, "src/app.js"), "utf8"), "export const value = 42;\n");
+      assert.equal(await readFile(path.join(repo, "src/extra.js"), "utf8"), 'export const note = "你好晨报";\n');
+      await assert.rejects(access(candApply), { code: "ENOENT" });
+
+      // 5. Re-applying an already-settled candidate is rejected cleanly
+      const reApply = capture();
+      assert.equal(
+        await main(["morning", "--state-root", stateRoot, "--apply", "cand_apply_01"], reApply.io),
+        1
+      );
+      assert.match(reApply.stderr(), /already been applied|status "applied"/i);
+    }
+  );
 });
