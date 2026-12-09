@@ -22,7 +22,7 @@ import { checkCoverage } from "../../../../src/long-task/goal/goal-draft.js";
 import { computeGoalHash } from "../../../../src/long-task/goal/goal-hash.js";
 import { toRecipeBindingRefs } from "../../../../src/long-task/goal/check-bindings.js";
 import type { CheckBindings } from "../../../../src/long-task/goal/check-bindings.js";
-import { CSV_DEMO_V1 } from "../../../../src/long-task/contracts/index.js";
+import { CSV_DEMO_V1, type GoalCard as ContractGoalCard } from "../../../../src/long-task/contracts/index.js";
 
 type Envelope = { card: GoalCard };
 
@@ -62,6 +62,15 @@ test("v1.1 样例卡与远端 CSV_DEMO_V1 逐项一致", () => {
     const expected = CSV_DEMO_V1.recipes[clause.clauseId as keyof typeof CSV_DEMO_V1.recipes];
     assert.deepEqual([...clause.checkIds], [...expected], `${clause.clauseId} 的配方表不一致`);
   }
+});
+
+test("v1.1 样例卡满足仓库契约类型：编译期赋值断言", () => {
+  const contractCard: ContractGoalCard = card;
+  assert.equal(contractCard.goalId, CSV_DEMO_V1.goalId);
+  assert.deepEqual(
+    contractCard.clauses.map((c) => c.clauseId),
+    [...CSV_DEMO_V1.clauseIds],
+  );
 });
 
 test("v1.1 样例卡不写可选投影 checkId，隐藏配方只留在 checkIds", () => {

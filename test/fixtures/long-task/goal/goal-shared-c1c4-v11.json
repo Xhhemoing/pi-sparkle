@@ -1,6 +1,6 @@
 {
   "sampleName": "shared-c1c4-v11",
-  "note": "v1.1 贯通样例，当前联调现行版：条款编号与文字对齐总设计 v1.0 第 486–489 行的 C1–C4，配方取自远端 CSV_DEMO_V1（reference/v11-remote/contracts-index.ts:310-323），联调期来源是 C 的 CSV_DEMO_CHECK_RECIPES，生产期对接宿主/D 的 acceptance[] 注册表（总负责人 2026-12-07 裁定 4）。条款只写 checkIds，不写可选投影 checkId（裁定 7）；C3 的隐藏配方 check-c3-keep-hidden 也在 checkIds 里，可见性只留在绑定记录的 visibleToWorker。repoPath 是占位路径，联调时由宿主换成隔离临时 Git 仓路径。手工写成，不是起草者产物；没有 ApprovalRecord。文件里的 expect 是样例自带的预期标注，不是契约字段，E 侧不需要读取它。",
+  "note": "v1.1 贯通样例，当前联调现行版：条款编号与文字对齐总设计 v1.0 第 486–489 行的 C1–C4，配方取自 CSV_DEMO_V1（src/long-task/contracts/index.ts:310-323），联调期来源是 C 的 CSV_DEMO_CHECK_RECIPES，生产期对接宿主/D 的 acceptance[] 注册表（总负责人 2026-12-07 裁定 4）。条款只写 checkIds，不写可选投影 checkId（裁定 7）；C3 的隐藏配方 check-c3-keep-hidden 也在 checkIds 里，可见性只留在绑定记录的 visibleToWorker。repoPath 是占位路径，联调时由宿主换成隔离临时 Git 仓路径。手工写成，不是起草者产物；没有 ApprovalRecord。文件里的 expect 是样例自带的预期标注，不是契约字段，E 侧不需要读取它。",
   "card": {
     "goalId": "csv-export",
     "version": 1,

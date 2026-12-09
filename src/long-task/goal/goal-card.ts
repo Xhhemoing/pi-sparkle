@@ -1,8 +1,8 @@
 /**
  * GoalCard / Clause 的类型定义与运行时结构校验。
  *
- * 契约来源：会议讨论/long-task-architecture-v1.0.html:781-799（Day 1 全员锁死的 5 份对接结构之一），
- * 条款字段按 v1.1 适配：checkIds 必填，checkId 是可选的 v1.0 投影（远端 contracts/index.ts:22-32）。
+ * 契约来源：src/long-task/contracts/index.ts:22-32（Day 1 全员锁死的 5 份对接结构之一），
+ * 条款字段按 v1.1 适配：checkIds 必填，checkId 是可选的 v1.0 投影。
  * 卡片九字段一字不差；A 不增删任何字段。
  *
  * checkId 的口径（总负责人 2026-12-07 裁定 7）：v1.1 卡片统一省略它，A 产出的卡一律不写；
