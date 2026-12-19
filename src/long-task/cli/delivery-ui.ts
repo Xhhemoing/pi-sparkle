@@ -18,11 +18,16 @@ const writeLabel = { applied: "已写入工地分支", refused: "工地写入被
   failed: "工地写入未完成", running: "工地写入进行中", prepared: "工地写入已准备", absent: "对账确认未写入", unknown: "结果未知，待核对" };
 const phaseLabel = { "pre-apply": "候选检查", "async-full": "异步全量检查", "pre-merge-main": "预合并检查" };
 
-export function renderProgress(view: DeliveryView): string {
+function progressLine(view: DeliveryView, includeWrite: boolean): string {
   const uncertain = view.write?.state === "unknown";
   const items = view.items.map(item => uncertain && (!view.itemId || item.id === view.itemId) ? item.id : `${item.id} ${item.status}`);
   const selected = view.items.some(item => item.id === view.itemId) ? undefined : view.itemId;
-  return [`${view.goalId} v${view.version}`, ...items, selected, view.attemptId, uncertain ? writeLabel.unknown : view.notice].filter(Boolean).join(" · ");
+  const notice = includeWrite && view.write ? writeLabel[view.write.state] : view.notice;
+  return [`${view.goalId} v${view.version}`, ...items, selected, view.attemptId, notice].filter(Boolean).join(" · ");
+}
+
+export function renderProgress(view: DeliveryView): string {
+  return progressLine(view, true);
 }
 
 function acceptanceBlocker(view: DeliveryView) {
@@ -94,9 +99,9 @@ export function renderDelivery(view: DeliveryView | HistoryView | GoalPreview): 
     return lines.flatMap(wrapLine).join("\n");
   }
   const { checks, write, trial, terms } = view;
-  const lines = ["验收台 · 只读导出记录", renderProgress(view), ...renderTerms(terms)];
+  const lines = ["验收台 · 只读导出记录", progressLine(view, false), ...renderTerms(terms)];
   if (write) {
-    lines.push(`工地 | ${writeLabel[write.state]}${write.reason ? `（${plain(write.reason)}）` : ""}`);
+    lines.push(`工地 | ${writeLabel[write.state]}`);
     if (write.action) lines.push(`动作 | ${write.action} · 候选${write.candidate ? ` ${write.candidate}` : "关联待补"}`);
     if (write.before && write.after) lines.push(`HEAD | ${write.before} → ${write.after}`);
   }

@@ -119,6 +119,25 @@ test("progress reports explicit budget and approval stops even without a check r
   }
 });
 
+test("progress and details both consult the supplied ledger before reporting integration", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "联调 账本 "));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const snapshot = join(dir, "run.json"), ledger = join(dir, "actions.json");
+  const ids = { goalId: "csv-export", goalVersion: 1, itemId: "W2" };
+  const item = { ...ids, status: "integrated", integratedCommit: "stale" };
+  await writeFile(snapshot, JSON.stringify({ ...ids, attemptId: "a1", runResult: { status: "integrated", item } }));
+  await writeFile(ledger, JSON.stringify({ actions: [] }));
+  for (const flag of ["--progress", "--evidence"]) {
+    const result = run(flag, snapshot, "--ledger", ledger);
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /结果未知，待核对/);
+    assert.doesNotMatch(result.stdout, /已集成到工地|已写入工地分支/);
+    if (flag === "--progress") assert.equal(result.stdout.trim().split("\n").length, 1);
+  }
+  assert.equal(run("--progress", snapshot, "--trial", ledger).status, 2);
+  assert.equal(run("--progress", snapshot, "--evidence", snapshot).status, 2);
+});
+
 test("standalone CLI reads legacy D refusal without mutating the export", async t => {
   const dir = await mkdtemp(join(tmpdir(), "验收 台 "));
   t.after(() => rm(dir, { recursive: true, force: true }));

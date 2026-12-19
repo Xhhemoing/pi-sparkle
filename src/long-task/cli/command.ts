@@ -9,7 +9,7 @@ import { renderDelivery, renderProgress } from "./delivery-ui.js";
 const help = `只读验收台（本地联调）
   pnpm exec tsx src/long-task/cli/standalone.ts --evidence <导出.json> [--ledger <账本导出.json>] [--trial <真人答复.json>]
   --goal <任务单.json>  预览 A 的 v1.1 GoalCard、起草结果、待回答问题或手工样例
-  --progress <导出.json>  仅显示一行调度和工作项进度
+  --progress <导出.json> [--ledger <账本导出.json>]  仅显示一行调度和工地进度
   --evidence  D 的单次 W2 / Day7 记录，或宿主导出的目标与工作项快照
   --ledger    同一次尝试的 B actions 导出，仅按原键读取工地动作
   --trial     绑定目标、版本、预合并树、checkRunId 和 sample.csv 文件指纹的真人答复归档
@@ -59,10 +59,6 @@ export interface DeliveryIO {
 /** Pass only the arguments following the host's route. Zero means rendered, never approved or merged. */
 export async function deliveryCommand(args: readonly string[], io: DeliveryIO): Promise<0 | 1 | 2> {
   if (args.length === 1 && args[0] === "--help") { io.stdout(help); return 0; }
-  if (args.length === 2 && args[1]?.trim() && !args[1].startsWith("--") && args[0] === "--progress") {
-    try { io.stdout(renderProgress(projectDelivery(await readJson(resolve(args[1]))))); return 0; }
-    catch { io.stderr("无法读取进度，请核对目标、版本与工作项。结果未知，待核对"); return 1; }
-  }
   if (args.length === 2 && args[1]?.trim() && !args[1].startsWith("--") && args[0] === "--goal") {
     try { io.stdout(renderDelivery(projectGoalPreview(await readJson(resolve(args[1]))))); return 0; }
     catch { io.stderr("无法预览任务单，请检查起草结果、整卡指纹、版本、条款、预算、截止时间和工地分支。结果未知，待核对"); return 1; }
@@ -75,26 +71,28 @@ export async function deliveryCommand(args: readonly string[], io: DeliveryIO): 
   for (let i = 0; i < args.length; i += 2) {
     const key = args[i]!;
     const path = args[i + 1];
-    if (!["--evidence", "--ledger", "--trial"].includes(key) || paths.has(key) || !path?.trim() || path.startsWith("--")) {
+    if (!["--evidence", "--progress", "--ledger", "--trial"].includes(key) || paths.has(key) || !path?.trim() || path.startsWith("--")) {
       io.stderr(help); return 2;
     }
     paths.set(key, resolve(path));
   }
-  const path = paths.get("--evidence");
-  if (!path) { io.stderr(help); return 2; }
-  let input = "验收材料";
+  const progress = paths.has("--progress");
+  const path = paths.get(progress ? "--progress" : "--evidence");
+  if (!path || (progress && (paths.has("--evidence") || paths.has("--trial")))) { io.stderr(help); return 2; }
+  const label = progress ? "进度" : "验收材料";
+  let input = label;
   try {
     const data = await readJson(path);
     const ledger = paths.get("--ledger");
     const trial = paths.get("--trial");
-    const sample = fields(data).snapshot ? await readSample(path) : undefined;
+    const sample = !progress && fields(data).snapshot ? await readSample(path) : undefined;
     input = "试用记录";
     const response = trial ? await readJson(trial) : undefined;
     input = "账本导出";
     const actions = ledger ? await readJson(ledger) : undefined;
-    input = "验收材料";
+    input = label;
     const view = projectDelivery(data, { ...(sample ? { sample } : {}), trial: response, ledger: actions });
-    io.stdout(renderDelivery(view));
+    io.stdout(progress ? renderProgress(view) : renderDelivery(view));
     return 0;
   } catch {
     io.stderr(`无法读取${input}，请检查文件、JSON 格式及目标版本。结果未知，待核对`);

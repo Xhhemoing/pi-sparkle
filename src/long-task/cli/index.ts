@@ -4,10 +4,12 @@
  * Each callback gets one string without a trailing newline. The host owns output and exit:
  * 0 rendered (including failures/unknown), 1 unreadable input, 2 invalid arguments.
  *
- * --goal <card.json> | --progress <export.json> | --history <lookup.json>
+ * --goal <card.json> | --history <lookup.json>
+ * --progress <export.json> [--ledger <actions.json>]
  * --evidence <export.json> [--ledger <actions.json>] [--trial <archive.json>]
  * The export identifies goalId/goalVersion. For a write include itemId, attemptId,
- * checkReceipt, applyReceipt and the matching goal or sourceRepo. Ledger is { actions }.
+ * checkReceipt, applyReceipt and the matching goal or sourceRepo. Ledger is { actions };
+ * supply a single export, embedded as ledger or via --ledger. Conflicts stay unknown.
  * For pre-merge include snapshot and checkReceipt; sample.csv is beside the export.
  *
  * For in-memory exports, use projectDelivery(exportData, sources) and pass the view

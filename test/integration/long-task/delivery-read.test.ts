@@ -4,7 +4,8 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { ActionLedger } from "../../../src/development/action-ledger.js";
-import { goalApplyIdempotencyKey, applyAudit, type ApplyBinding } from "../../../src/long-task/scheduler/apply-ledger.js";
+import { applyGoalCandidate, goalApplyIdempotencyKey, applyAudit, type ApplyBinding } from "../../../src/long-task/scheduler/apply-ledger.js";
+import type { ApplyReceipt, CheckReceipt, GoalIntegratorPort } from "../../../src/long-task/contracts/index.js";
 import { projectDelivery, renderDelivery, renderProgress } from "../../../src/long-task/cli/index.js";
 
 for (const archive of [false, true]) test(`read real ActionLedger exports, archive=${archive}`, async t => {
@@ -28,6 +29,8 @@ for (const archive of [false, true]) test(`read real ActionLedger exports, archi
     checkedHeadOrCandidate: "x", allPassed: true, results: [{ clauseId: "C1", status: "pass" }] } };
   const display = (change: object) => renderDelivery(projectDelivery({ ...checked, ...change }, { ledger: { actions } }));
   assert.match(display({}), /已写入工地分支/);
+  assert.match(display({ ledger: { actions: [] } }), /结果未知，待核对/);
+  assert.match(display({ ledger: { actions: structuredClone(actions) } }), /已写入工地分支/);
   const integrated = { ...binding, status: "integrated", integratedCommit: "next" };
   for (const change of [{ after: "other" }, { applyReceipt: { ...receipt, actionId: "different" } },
     { checkReceipt: { ...checked.checkReceipt, goalVersion: 2 } }, { checkReceipt: { ...checked.checkReceipt, itemId: "W2" } }]) {
@@ -83,9 +86,58 @@ test("B check-refused stays distinct when the same export contains only a previo
   const old = { idempotencyKey: goalApplyIdempotencyKey(goal.goalId, 1, "W1", "lin-w1:1") };
   const show = (actions: unknown[], update = {}) => renderDelivery(projectDelivery({ ...input, ...update }, { ledger: { actions } }));
   assert.match(show([old]), /未发起工地写入/);
+  assert.match(renderProgress(projectDelivery(input)), /检查拦截，未发起工地写入/);
   const current = { idempotencyKey: goalApplyIdempotencyKey(goal.goalId, 1, "W2", attemptId) };
   assert.match(show([old, current]), /结果未知，待核对/);
   assert.match(show([old], { attemptId: "lin-w2:2" }), /结果未知，待核对/);
   assert.match(show([old], { applyCall: {} }), /结果未知，待核对/);
   assert.match(show([old], { before: "old", after: "new" }), /结果未知，待核对/);
 });
+
+for (const status of ["refused", "unknown", "needs-reconciliation"] as const) {
+  test(`read B ledger after v1.1 integrator ${status} without replaying the request`, async t => {
+    const root = await mkdtemp(join(tmpdir(), "sparkle-e-apply-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const ledger = new ActionLedger(root);
+    const ids = { goalId: "csv-export", goalVersion: 1, itemId: "W2", attemptId: "lin-w2:1" };
+    const targetRef = "refs/heads/goal/csv-export", candidateWriteActionId = "candidate-2";
+    const binding: ApplyBinding = { ...ids, checkRunId: "ck2", targetKind: "goal-branch", targetRef, previousHead: "old",
+      sourceRepo: root, candidateWriteActionId, candidateSignature: "signature", attemptOrdinal: 1, lineageId: "lin-w2", retryAllowed: false };
+    const checkReceipt: CheckReceipt = { checkRunId: "ck2", attemptId: ids.attemptId, phase: "pre-apply", checkedHeadOrCandidate: "candidate",
+      allPassed: true, results: [{ clauseId: "C2", recipeId: "check-c2-empty", status: "pass", summary: "test" }] };
+    const calls: ApplyReceipt[] = [];
+    const integrator: GoalIntegratorPort = {
+      async verifyCandidate() { throw new Error("unexpected verification"); },
+      async observeGitApplyState() { throw new Error("unexpected reconciliation"); },
+      async applyToGoal({ actionId, idempotencyKey }) {
+        const receipt: ApplyReceipt = { actionId, idempotencyKey, status, targetKind: "goal-branch", targetRef,
+          candidateWriteActionId, checkRunId: "ck2", reason: "private-output: 已合入 main" };
+        calls.push(receipt);
+        return receipt;
+      }
+    };
+    const outcome = await applyGoalCandidate(ledger, integrator, binding, { ...ids, targetRef, checkReceipt, candidateWriteActionId,
+      candidatePath: "candidate", candidateBaseHead: "old", scopePolicy: { allowedWritePaths: ["src/export"], protectedPaths: [] } });
+    assert.equal(outcome.status, status === "refused" ? "refused" : "unknown");
+    const actions = await ledger.list();
+    const input = { ...binding, checkReceipt, applyReceipt: calls[0], before: "old", after: "old" };
+    const view = projectDelivery(input, { ledger: { actions } });
+    const expected = status === "refused" ? /工地写入被拒绝/ : /结果未知，待核对/;
+    assert.match(renderProgress(view), expected);
+    assert.match(renderDelivery(view), expected);
+    assert.ok(renderDelivery(view).includes(calls[0]!.actionId));
+    assert.doesNotMatch(renderDelivery(view), /private-output|已合入|已写入工地分支|未发起工地写入/);
+    const ledgerOnly = projectDelivery({ ...binding, checkReceipt }, { ledger: { actions } });
+    assert.doesNotMatch(renderDelivery(ledgerOnly), /private-output|已合入|写入被拒绝/);
+    assert.match(renderProgress(ledgerOnly), status === "refused" ? /工地写入未完成/ : expected);
+    const mismatched = projectDelivery({ ...input, applyReceipt: { ...calls[0], actionId: "other" } }, { ledger: { actions } });
+    assert.match(renderProgress(mismatched), /结果未知，待核对/);
+    assert.doesNotMatch(renderDelivery(mismatched), /动作 \||工地写入被拒绝/);
+    const stale = { ...ids, status: "integrated", integratedCommit: "stale" };
+    const conflict = projectDelivery({ ...input, items: [stale] }, { ledger: { actions } });
+    assert.match(renderProgress(conflict), /结果未知，待核对/);
+    assert.doesNotMatch(renderDelivery(conflict), /已集成到工地|已写入工地分支/);
+    assert.deepEqual(await ledger.list(), actions);
+    assert.equal(calls.length, 1);
+  });
+}

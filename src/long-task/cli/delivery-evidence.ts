@@ -279,7 +279,7 @@ export function projectDelivery(input: unknown, sources: DeliverySources = {}) {
   const cardBinding = { digest, exported: data.goalHash !== undefined, snapshot: snapshotHash !== undefined };
   const progress = mismatch ? { items: [], notice: "任务单指纹不匹配，结果未知，待核对", conflict: true } : projectProgress(data);
   const issue = mismatch ? progress.notice : progress.conflict ? "调度结果与工作项不一致" : undefined;
-  const write = readBranchWrite(data, sources.ledger === undefined ? data.ledger : sources.ledger);
+  const write = readBranchWrite(data, sources.ledger);
   const checks = projectChecks(data, clauses, issue, write?.state === "unknown");
   return { ...goal, ...progress, cardBinding, checks,
     itemId: identifier(data.itemId) ? data.itemId : undefined,
