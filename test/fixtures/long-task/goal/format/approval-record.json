@@ -1,0 +1,8 @@
+{
+  "goalId": "csv-export",
+  "version": 1,
+  "goalHash": "521064e5b8383c4a199ce7e18123ed92cc699bbcc7dc04a1f91aa7ab751d0f8b",
+  "entryPointId": "host-ui/approve-dialog",
+  "approvedAtUtc": "2026-11-30T18:40:00Z",
+  "approverId": "u-1042"
+}

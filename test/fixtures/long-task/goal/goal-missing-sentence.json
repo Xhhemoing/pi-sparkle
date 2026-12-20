@@ -1,0 +1,57 @@
+{
+  "sampleName": "missing-sentence",
+  "note": "漏句版：结构照样合法（能通过 assertGoalCard），只是删掉了 C2，于是原话第二句「空数据的时候只输出表头」无人认领。用来说明结构校验拦不住漏句，必须靠覆盖检查。",
+  "card": {
+    "goalId": "csv-export",
+    "version": 1,
+    "repoPath": "D:/work/task-board",
+    "goalBranch": "goal/csv-export",
+    "userPrompt": "把现在的任务列表导成 CSV，加上中英文表头。空数据的时候只输出表头。原来的 6 列顺序不要动。Excel 打开不能乱码。导出前先弹一个确认框，不要自动下载。",
+    "nonGoals": ["不改任务列表的筛选与排序功能", "不做定时自动导出"],
+    "autoIntegrateInGoalBranch": true,
+    "budgetMicros": 8000000,
+    "deadlineUtc": "2026-12-05T12:00:00Z",
+    "clauses": [
+      {
+        "clauseId": "C1",
+        "sourceQuote": "加上中英文表头",
+        "kind": "new",
+        "description": "表头只有一行，每个列名在同一格里同时写中文和英文；列名与现有 6 列一一对应。",
+        "ownerItemId": "W1",
+        "checkIds": []
+      },
+      {
+        "clauseId": "C3",
+        "sourceQuote": "原来的 6 列顺序不要动",
+        "kind": "keep",
+        "description": "导出列顺序与现有界面表格一致，6 列不得增删或换位。",
+        "ownerItemId": "W2",
+        "checkIds": []
+      },
+      {
+        "clauseId": "C4",
+        "sourceQuote": "Excel 打开不能乱码",
+        "kind": "manual",
+        "description": "怎么做：用 Excel 打开导出的 CSV。该看到：中文不乱码、多行文本不断行。失败是什么样：出现乱码方块或问号。",
+        "ownerItemId": "delivery",
+        "checkIds": []
+      },
+      {
+        "clauseId": "C5",
+        "sourceQuote": "导出前先弹一个确认框",
+        "kind": "new",
+        "description": "点导出后先弹确认框，确认才生成文件；取消则什么都不做。",
+        "ownerItemId": "W1",
+        "checkIds": []
+      }
+    ]
+  },
+  "approval": null,
+  "tombstones": [],
+  "expect": {
+    "coverage": "reject",
+    "holes": ["空数据的时候只输出表头。"],
+    "approval": "n/a",
+    "invalidated": []
+  }
+}
