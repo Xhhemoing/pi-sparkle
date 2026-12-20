@@ -12,6 +12,7 @@ import {
   type WorkItem
 } from "../../../src/long-task/contracts/index.js";
 import {
+  GoalBudgetLedger,
   type GoalRunResult,
   goalApplyIdempotencyKey,
   lookupActionByIdempotencyKey
@@ -228,10 +229,15 @@ test("B + C CSV end-to-end integration: W1 applied, W2 bad refused on C3, W2 fix
     };
 
     const ledger = new ActionLedger(ledgerDir, { completedCheckArchive: true });
-    const ports = { items, worker, integrator, ledger };
+    const budgetLedger = new GoalBudgetLedger(goal.budgetMicros);
+    const ports = { items, worker, integrator, ledger, budgetLedger };
     await assert.rejects(host().coordinator(ports));
     await host().review({ confirm: async () => true, select: async () => assert.fail("approval only"), notify() {} });
-    const coordinator = await host().coordinator(ports);
+    // A JavaScript embedder may omit the goal's budget when reattaching.
+    const incomplete = { items, worker, integrator, ledger } as typeof ports;
+    await assert.rejects(host().coordinator(incomplete), /budget/i);
+    budgetLedger.reserve(340_000)!(undefined);
+    let coordinator = await host().coordinator(ports);
     const reported = async (runResult: GoalRunResult, receipt = lastCheck) => projectDelivery({
       goal, goalHash: draft.goalHash, goalId: goal.goalId, goalVersion: goal.version, items: coordinator.items,
       runResult, itemId: runResult.item?.itemId, attemptId: receipt.attemptId, checkReceipt: receipt,
@@ -261,6 +267,16 @@ test("B + C CSV end-to-end integration: W1 applied, W2 bad refused on C3, W2 fix
     assert.equal(w1Stored.targetKind, "goal-branch");
     assert.equal(w1Stored.newHead, w1Head);
     assert.equal(await reported(w1Result), "applied");
+
+    const spent = coordinator.budget;
+    assert.ok(spent.knownMicros > 0);
+    assert.equal(spent.reservedMicros, 340_000);
+    coordinator = await host().coordinator({ ...ports, items: coordinator.items,
+      budgetLedger: new GoalBudgetLedger(goal.budgetMicros, spent) });
+    assert.deepEqual(coordinator.budget, spent);
+    const excess = await coordinator.runNext({ baseHead: w1Head, timeoutMs: 15_000, maxCostMicros: spent.remainingMicros + 1 });
+    assert.equal(excess.status, "budget-exhausted");
+    assert.equal((await ledger.list()).length, 1);
 
     // Act 2: W2 attempt #1 swaps amount/status -> real C3 check fails -> goal branch stays at w1Head.
     const w2BadResult = await coordinator.runNext({

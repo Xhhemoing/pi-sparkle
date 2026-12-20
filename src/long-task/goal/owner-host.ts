@@ -210,11 +210,13 @@ export function createOwnerHost(options: OwnerHostOptions) {
     ui.notify("已记录“" + selected + "”，未合入 main。");
   }
 
-  async function coordinator(ports: Omit<GoalCoordinatorOptions, "goal" | "goalHash" | "approvalLookup" | "nowMs">) {
+  async function coordinator(ports: Omit<GoalCoordinatorOptions, "goal" | "goalHash" | "approvalLookup" | "nowMs"> &
+    Required<Pick<GoalCoordinatorOptions, "budgetLedger">>) {
     const owner = await authorized(options);
     requireCurrent(await approved(owner));
+    if (!ports.budgetLedger) throw new Error("The host must supply the goal's shared or restored budget ledger");
     // Take the card and its hash from the same authenticated selection.
-    return new GoalCoordinator({ ...ports, goal: owner.card, goalHash: owner.goalHash, approvalLookup });
+    return new GoalCoordinator({ ...ports, goal: owner.card, goalHash: owner.goalHash, approvalLookup, nowMs: Date.now });
   }
 
   return { approvalLookup, coordinator, read: async () => (await open()).result, review };

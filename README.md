@@ -120,7 +120,11 @@ and outside worker control. The host's `current()` authenticates the operator an
 selected A draft. Return `null` when authorization is unavailable. The command never takes
 identity or consent from a file, a chat message or model parameters.
 
-After approval, `owner.coordinator(ports)` uses the approved card for dispatch. For CSV trials,
+After approval, `owner.coordinator(ports)` uses the approved card for dispatch. Supply the
+same `budgetLedger` to every dispatcher for this goal. On restart the host must restore
+the goal's work items and `GoalBudgetLedger` from its last authoritative snapshot, including
+unsettled reservations. If that state is missing, stop dispatch and reconcile first.
+For CSV trials,
 the optional `delivery()` provider must independently verify settled writes and return live
 branch heads, the matching pre-merge check and the trusted path and digest for `sample.csv`.
 Leave it absent until that evidence is available. Reopen with the same private directory to
