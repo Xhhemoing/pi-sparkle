@@ -88,7 +88,7 @@ function compareLex(left: string, right: string): number {
 function hasUnsafePathChars(value: string): boolean {
   for (const ch of value) {
     const code = ch.codePointAt(0) ?? 0;
-    if (code < 32 || code === 127 || "\\:*?[]{}|\ufffd".includes(ch)) {
+    if (code < 32 || code === 127 || "\\:*?|\ufffd".includes(ch)) {
       return true;
     }
   }
@@ -96,7 +96,15 @@ function hasUnsafePathChars(value: string): boolean {
 }
 
 function normalizeLiteralRelativePath(raw: unknown, label: string, forbidDotGit: boolean): string {
-  if (typeof raw !== "string" || raw.length === 0 || raw.length > 256 || hasUnsafePathChars(raw)) {
+  // Input policies forbid glob syntax. Git tree entries are already concrete names.
+  if (typeof raw !== "string" || raw.length > 256 || /[[\]{}]/u.test(raw)) {
+    failValidation(`${label} must be a non-empty literal relative slash-separated path`);
+  }
+  return normalizeRepositoryPath(raw, label, forbidDotGit);
+}
+
+function normalizeRepositoryPath(raw: string, label: string, forbidDotGit: boolean): string {
+  if (raw.length === 0 || hasUnsafePathChars(raw)) {
     failValidation(`${label} must be a non-empty literal relative slash-separated path`);
   }
   if (raw.startsWith("/") || raw.endsWith("//")) {
@@ -309,7 +317,7 @@ async function materializeFromGitCommit(
     // Skip symlinks (120000), gitlinks (160000), and .git paths.
     if (mode === "120000" || mode === "160000" || objType !== "blob") continue;
     if (hasDotGitSegment(relPath)) continue;
-    const normalizedRel = normalizeLiteralRelativePath(relPath, "git tree path", true);
+    const normalizedRel = normalizeRepositoryPath(relPath, "git tree path", true);
     blobItems.push({ mode, sha, relPath: normalizedRel });
   }
 

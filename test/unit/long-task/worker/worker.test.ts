@@ -575,6 +575,36 @@ describe("Module C: IsolatedWorkerPod & CSV Demo Fake Worker", () => {
     }
   });
 
+  it("reads tracked route names and long tree paths without accepting them as write policies", async () => {
+    const root = await createTempDir("tree-paths");
+    try {
+      const repoPath = path.join(root, "repo");
+      await createCsvDemoFixtureRepo(repoPath);
+      const files = ["src/routes/[id].mjs", "src/{locale}/index.ts", "long/".repeat(53) + "page.ts"];
+      for (const name of files) {
+        const fullPath = path.join(repoPath, name);
+        await mkdir(path.dirname(fullPath), { recursive: true });
+        await writeFile(fullPath, name);
+      }
+      execFileSync("git", ["-C", repoPath, "-c", "core.longpaths=true", "add", "--all"]);
+      execFileSync("git", ["-C", repoPath, "-c", "core.longpaths=true", "commit", "-m", "add routes"]);
+      const input = makeRunInput({ repoPath, baseHead: "HEAD" });
+      const seen: string[] = [];
+      const pod = new IsolatedWorkerPod(async ({ workspacePath }) => {
+        for (const name of files) seen.push(await readFile(path.join(workspacePath, name), "utf8"));
+        return { reportSummary: "read routes", cost: { state: "known", micros: 0 } };
+      });
+      for (const name of files) {
+        await assert.rejects(pod.runWorker({ ...input, allowedWritePaths: [name] }), /literal relative/);
+      }
+      const receipt = await pod.runWorker({ ...input, kind: "research", allowedWritePaths: [] });
+      assert.equal(receipt.status, "done");
+      assert.deepEqual(seen, files);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("uses the requested Git commit even at HEAD and refuses unresolved bases before dispatch", async () => {
     const root = await createTempDir("committed-base");
     try {
