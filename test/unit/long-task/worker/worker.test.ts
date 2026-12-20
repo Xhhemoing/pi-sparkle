@@ -603,6 +603,37 @@ describe("Module C: IsolatedWorkerPod & CSV Demo Fake Worker", () => {
     assert.deepEqual(await readdir(workspaceRoot), []);
   });
 
+  for (const stop of ["cancelled", "timeout"] as const) {
+    it(`never releases a candidate when stopped during the output scan (${stop})`, async (t) => {
+      const root = await createTempDir("scan-cancel");
+      t.after(() => rm(root, { recursive: true, force: true }));
+      const repoPath = path.join(root, "repo");
+      const workspaceRoot = path.join(root, "workspaces");
+      await mkdir(repoPath);
+      const controller = new AbortController();
+      const input = makeRunInput({ repoPath, baseHead: "fixture" });
+      if (stop === "timeout") t.mock.timers.enable({ apis: ["setTimeout"] });
+      const pod = new IsolatedWorkerPod(async ({ workspacePath }) => {
+        await mkdir(path.join(workspacePath, "src/export"), { recursive: true });
+        await writeFile(path.join(workspacePath, "src/export/csv.mjs"), "export default 27;");
+        // Handler resolution runs as microtasks. The scan must yield for real filesystem I/O.
+        setImmediate(() => {
+          if (stop === "timeout") t.mock.timers.tick(input.timeoutMs);
+          else controller.abort();
+        });
+        return { reportSummary: "generated", cost: { state: "known", micros: 27 }, effectsSettled: stop !== "timeout" };
+      }, { workspaceRoot });
+      const receipt = await pod.runWorker(input, controller.signal);
+      assert.equal(receipt.status, "cancelled");
+      assert.equal(receipt.failureClass, stop);
+      assert.equal(receipt.candidatePath, null);
+      assert.equal(receipt.candidateSignature, null);
+      assert.equal(receipt.effectsSettled, stop !== "timeout");
+      assert.deepEqual(receipt.cost, { state: "known", micros: 27 });
+      assert.deepEqual(await readdir(workspaceRoot), []);
+    });
+  }
+
   for (const [boundary, maxWorkspaceFiles, maxWorkspaceBytes] of [
     ["file count", 1, 6], ["cumulative bytes", 2, 5], ["exact limits", 2, 6]
   ] as const) {

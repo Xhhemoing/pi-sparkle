@@ -434,15 +434,17 @@ async function copySourceTreeSkippingGitAndSymlinks(
 }
 
 // Do not let a file that grows after lstat turn a bounded scan into an unbounded read.
-async function readScannedFile(fullPath: string, expected: Stats): Promise<Buffer | undefined> {
+async function readScannedFile(fullPath: string, expected: Stats, signal: AbortSignal): Promise<Buffer | undefined> {
   const handle = await open(fullPath, "r");
   try {
     const matches = (st: Stats): boolean => st.isFile() && st.dev === expected.dev && st.ino === expected.ino &&
       st.size === expected.size && st.mtimeMs === expected.mtimeMs;
     if (!matches(await handle.stat())) return undefined;
+    signal.throwIfAborted();
     const bytes = Buffer.allocUnsafe(expected.size);
     let offset = 0;
     while (offset < bytes.length) {
+      signal.throwIfAborted();
       const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset);
       if (bytesRead === 0) return undefined;
       offset += bytesRead;
@@ -453,7 +455,9 @@ async function readScannedFile(fullPath: string, expected: Stats): Promise<Buffe
   }
 }
 
-async function scanWorkspaceAfterRun(workspacePath: string, maxFiles: number, maxBytes: number): Promise<PostRunScanResult> {
+async function scanWorkspaceAfterRun(
+  workspacePath: string, maxFiles: number, maxBytes: number, signal: AbortSignal
+): Promise<PostRunScanResult> {
   const files = new Map<string, Buffer>();
   const directories = new Set<string>();
   let remainingBytes = maxBytes;
@@ -472,10 +476,12 @@ async function scanWorkspaceAfterRun(workspacePath: string, maxFiles: number, ma
   let violation = false;
 
   async function walk(currentDir: string, relPrefix: string): Promise<void> {
+    signal.throwIfAborted();
     const entries = await readdir(currentDir, { withFileTypes: true });
     entries.sort((a, b) => compareLex(a.name, b.name));
 
     for (const entry of entries) {
+      signal.throwIfAborted();
       if (entry.name.toLowerCase() === ".git") {
         violation = true;
         return;
@@ -502,7 +508,8 @@ async function scanWorkspaceAfterRun(workspacePath: string, maxFiles: number, ma
           violation = true;
           return;
         }
-        const bytes = await readScannedFile(fullPath, st);
+        signal.throwIfAborted();
+        const bytes = await readScannedFile(fullPath, st, signal);
         if (bytes === undefined) {
           violation = true;
           return;
@@ -684,9 +691,15 @@ export class IsolatedWorkerPod implements WorkerPodPort {
 
     let handlerResult: WorkerHandlerResult | undefined;
     let handlerError: unknown;
+    let scan: PostRunScanResult | undefined;
 
     try {
       handlerResult = await Promise.race([handlerPromise, abortSignalPromise]);
+      // Keep both cancellation sources active until the scan has closed its file handles.
+      if (handlerResult && handlerResult.outcome !== "failed" && !controller.signal.aborted) {
+        scan = await scanWorkspaceAfterRun(workspacePath, maxFiles, maxBytes, controller.signal)
+          .catch((): PostRunScanResult => ({ violation: true, files: new Map(), directories: new Set() }));
+      }
     } catch (err) {
       handlerError = err;
     } finally {
@@ -724,7 +737,7 @@ export class IsolatedWorkerPod implements WorkerPodPort {
       };
     }
 
-    if (handlerError !== undefined || handlerResult === undefined || handlerResult.outcome === "failed") {
+    if (handlerError !== undefined || handlerResult === undefined || handlerResult.outcome === "failed" || scan === undefined) {
       const cleanupOk = await safeRemoveWorkspace(workspacePath);
       const errText =
         handlerResult?.reportSummary ??
@@ -750,9 +763,6 @@ export class IsolatedWorkerPod implements WorkerPodPort {
     }
 
     const cost = normalizeCostObservation(handlerResult.cost ?? recordedCost, input.maxCostMicros);
-    const scan = await scanWorkspaceAfterRun(workspacePath, maxFiles, maxBytes).catch((): PostRunScanResult => ({
-      violation: true, files: new Map(), directories: new Set()
-    }));
     const diffs = scan.violation ? [] : diffSnapshots(baseline.files, scan.files);
     const changedPaths = diffs.map((d) => d.path);
 
