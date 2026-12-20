@@ -17,7 +17,7 @@ function targetFor(data: Fields): string | undefined {
 
 // Ledger exports bypass the mutable store's snapshot reader. Check the transition evidence
 // before trusting a terminal state, especially after a stopped worker was reconciled.
-function hasHistory(record: ActionRecord) {
+export function hasHistory(record: ActionRecord | Fields) {
   const { history } = record;
   if (!Array.isArray(history) || !history.length || history.length !== record.version) return false;
   const first = history[0]!;

@@ -1,5 +1,6 @@
 import type { DeliveryView, GoalPreview } from "./delivery-evidence.js";
 import type { HistoryView } from "./delivery-history.js";
+import type { HandoffView } from "./delivery-handoff.js";
 
 // Normalize external text before splitting long fields for the terminal.
 function plain(text: string): string {
@@ -74,7 +75,36 @@ function renderTerms(terms: DeliveryView["terms"]) {
   return lines;
 }
 
-export function renderDelivery(view: DeliveryView | HistoryView | GoalPreview): string {
+function renderHandoff({ main, preMerge, refused, unknown }: HandoffView) {
+  const lines = ["验收台 · CSV 联调包（只读）", "主线 | csv-export v1"];
+  if (!main) lines.push(`主线关联未知 | ${writeLabel.unknown}，请核对候选、检查、写前记录与账本`);
+  else {
+    for (const { view, checkRunId, candidate } of main.stages) {
+      const checks = view.checks.rows.map(r => `${r.clause.id} ${checkLabel[r.state]}`).join(" · ");
+      lines.push(`${view.itemId} ${view.attemptId} | ${writeLabel[view.write!.state]} · ${checks}`, `检查 | ${checkRunId}`);
+      lines.push(`候选 | ${candidate}`);
+      if (view.write?.action) lines.push(`动作 | ${view.write.action}`);
+      if (view.write?.after) lines.push(`工地 HEAD | ${view.write.after}`);
+    }
+    lines.push("主线记录 | main 未变，尚未合入");
+  }
+  if (preMerge) lines.push("预合并检查通过（D 条款汇总） | C1、C2、C3，未单列配方明细",
+    `预合并树 | ${preMerge.tree} · 检查 ${preMerge.check}`, `C4 待验 | data/sample.csv（${preMerge.bytes} 字节），需本次人工确认`,
+    `文件 SHA-256 | ${preMerge.sha256}`);
+  else lines.push("预合并 | 快照、检查或试用文件不适用，请核对版本、分支和树后重新检查");
+  lines.push("独立异常场景 | 各自使用单独账本");
+  if (refused) lines.push(`拒写样例 | 候选检查通过，${writeLabel.refused}${refused.recheck ? "（写入前复验未通过）" : ""}`,
+    `检查 | ${refused.checkRunId} · 动作 ${refused.view.write!.action}`);
+  else lines.push(`拒写样例 | 关联未知，${writeLabel.unknown}`);
+  if (unknown) lines.push(`未决样例 | ${writeLabel.unknown}，暂停等待人工处理，禁止自动重试`,
+    `检查 | ${unknown.checkRunId} · 动作 ${unknown.view.write!.action}`);
+  else lines.push(`未决样例 | 关联未知，${writeLabel.unknown}，禁止自动重试`);
+  lines.push("收货已禁用 | 只读材料，未收到本次真人确认");
+  return lines.flatMap(wrapLine).join("\n");
+}
+
+export function renderDelivery(view: DeliveryView | HistoryView | GoalPreview | HandoffView): string {
+  if ("handoff" in view) return renderHandoff(view);
   if ("history" in view) return renderHistory(view);
   if ("fault" in view) {
     const lines = [`任务单 · 只读${view.sample ? "样例" : "起草记录"}`, `${view.goalId} v${view.version} · ${view.fault}`];

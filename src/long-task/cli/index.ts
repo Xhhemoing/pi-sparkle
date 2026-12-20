@@ -5,6 +5,7 @@
  * 0 rendered (including failures/unknown), 1 unreadable input, 2 invalid arguments.
  *
  * --goal <card.json> | --history <lookup.json>
+ * --handoff <D export root> reads the six manifest-bound data files, without trial overrides.
  * --progress <export.json> [--ledger <actions.json>]
  * --evidence <export.json> [--ledger <actions.json>] [--trial <archive.json>]
  * The export identifies goalId/goalVersion. For a write include itemId, attemptId,
@@ -16,7 +17,8 @@
  * to renderDelivery or a session's createDeliveryPanel(ctx).show(view). The host
  * supplies snapshots. No command registration, approval, retry or submission here.
  */
-export { deliveryCommand, type DeliveryIO } from "./command.js";
+export { deliveryCommand, readHandoff, type DeliveryIO } from "./command.js";
+export { projectHandoff, type HandoffFiles, type HandoffView } from "./delivery-handoff.js";
 export { projectDelivery, projectGoalPreview, type DeliverySources, type DeliveryView, type GoalPreview } from "./delivery-evidence.js";
 export { projectHistory, type HistoryFiles, type HistoryView } from "./delivery-history.js";
 export { renderDelivery, renderProgress } from "./delivery-ui.js";
