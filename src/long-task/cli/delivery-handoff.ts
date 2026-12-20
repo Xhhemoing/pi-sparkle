@@ -21,6 +21,11 @@ function oid(value: unknown): value is string {
   return typeof value === "string" && /^[a-f0-9]{40}$/.test(value);
 }
 
+// Paths are evidence from the exporting host. Compare them verbatim, never resolve or open them.
+function evidencePath(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0 && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(value);
+}
+
 function one(rows: unknown, key: string, value: unknown) {
   requireMatch(Array.isArray(rows) && typeof value === "string" && value.length > 0);
   const matches = rows.map(fields).filter(r => r[key] === value);
@@ -59,9 +64,9 @@ function step(stage: Stage, actions: Fields[], run: Fields, check: Fields, recei
   requireMatch(write.kind === "candidate-write" && write.state === "completed" && hasHistory(write) &&
     write.idempotencyKey === key && input.idempotencyKey === key && input.goalId === goalId && input.goalVersion === goalVersion &&
     input.itemId === itemId && input.attemptId === attemptId && input.attemptOrdinal === ordinal && input.lineageId === item.lineageId &&
-    input.baseHead === before && identifier(input.repoPath) && output.candidateWriteActionId === write.actionId &&
+    input.baseHead === before && evidencePath(input.repoPath) && output.candidateWriteActionId === write.actionId &&
     output.attemptId === attemptId && output.status === "candidate" && output.effectsSettled === true &&
-    identifier(output.candidateSignature) && output.candidatePath === path && identifier(path));
+    identifier(output.candidateSignature) && output.candidatePath === path && evidencePath(path));
   const view = projectDelivery({ goalId, goalVersion, itemId, attemptId, items: [item], runResult: run,
     before, after, sourceRepo: input.repoPath, candidateSignature: output.candidateSignature,
     checkReceipt: check, applyReceipt: receipt }, { ledger: { actions } });

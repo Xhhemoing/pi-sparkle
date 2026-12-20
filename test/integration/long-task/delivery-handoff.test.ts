@@ -25,7 +25,9 @@ function record(kind: string, actionId: string, idempotencyKey: string, state: s
 function step(name: string, itemId: string, ordinal: number, before: string, after: string, status: string) {
   const lineageId = itemId === "W1" ? "header" : "empty", attemptId = `${lineageId}:${ordinal}`;
   const scene = status === "refused" || status === "unknown" ? status : "journey";
-  const candidatePath = `${scene}/candidates/${name}`, sourceRepo = `${scene}/source`;
+  const sourceRepo = scene === "journey" ? "C:\\联调 D\\source" : `${scene}/source`;
+  const candidatePath = scene === "journey" ? `C:\\联调 D\\candidates\\${name}` :
+    scene === "refused" ? `/tmp/联调 D/${"workspace/".repeat(26)}${name}` : `${scene}/candidates/${name}`;
   const candidateWriteActionId = `write-${name}`, candidateSignature = `sig-${name}`, checkRunId = `ck-${name}`;
   const actionId = `apply-${name}`, idempotencyKey = goalApplyIdempotencyKey(csv.goalId, 1, itemId, attemptId);
   const runKey = `goal:csv-export:v1:run:${encodeURIComponent(attemptId)}`;
@@ -107,6 +109,7 @@ test("D handoff: separate cases with the same key, clause aggregate and fresh ma
   assert.match(text, /C4.*待验.*sample.csv/);
   assert.ok(text.includes(info.sha256));
   assert.match(text, /收货已禁用/);
+  assert.doesNotMatch(text, /联调 D|workspace\//);
   assert.doesNotMatch(text, /private detail|hidden|已合入|真人答复记录/);
   const pages: string[] = [];
   const panel = createDeliveryPanel({ hasUI: true, ui: { setWidget(_, lines) { if (lines) pages.push(...lines.slice(1)); },
@@ -129,6 +132,7 @@ test("public delivery route distinguishes rendering from verification, IO and us
   const data = fixture();
   await writeHandoff(dir, data);
   assert.equal(await main(args, io), 0);
+  assert.match(out[0]!, /W2.*已写入工地分支/);
   assert.equal(out.pop(), renderDelivery(await readHandoff(dir)) + "\n");
   data.preMerge.checkReceipt.checkRunId = "stale";
   await writeHandoff(dir, data);
@@ -174,7 +178,9 @@ test("Pi user command opens the same handoff as the CLI and clears a stale panel
   await command.handler(basename(dir), { ...ctx, hasUI: false });
   assert.deepEqual(pages, []);
   await command.handler(`"${basename(dir)}"`, ctx);
-  assert.equal(pages.join("\n"), renderDelivery(await readHandoff(dir)));
+  const shown = pages.join("\n");
+  assert.equal(shown, renderDelivery(await readHandoff(dir)));
+  assert.match(shown, /工地写入被拒绝/);
   assert.equal(visible, true);
   await command.handler("missing-private-path", ctx);
   assert.equal(visible, false);
@@ -187,8 +193,21 @@ test("Pi user command opens the same handoff as the CLI and clears a stale panel
   await assert.rejects(command.handler(basename(dir), ctx), /shut down/);
 });
 
+test("D handoff rejects even matching malformed candidate paths", () => {
+  for (const path of ["   ", "one\ntwo", "bad\0name"]) {
+    const data = fixture();
+    const write = data.refused.ledger[0]!;
+    const output = JSON.parse(write.resultCanonicalJson!);
+    write.resultCanonicalJson = JSON.stringify({ ...output, candidatePath: path });
+    data.refused.checkReceipt.checkedHeadOrCandidate = path;
+    assert.equal(projectHandoff(data).refused, undefined);
+  }
+});
+
 test("D handoff: conflicting bindings and incomplete pre-merge exports cannot confirm delivery", () => {
   const edits: ((f: ReturnType<typeof fixture>) => void)[] = [
+    f => { f.journey.declined.receipt.checkedHeadOrCandidate += " "; },
+    f => { f.journey.declined.receipt.checkedHeadOrCandidate = f.journey.declined.receipt.checkedHeadOrCandidate.replaceAll("\\", "/"); },
     f => { f.journey.declined.receipt.results.splice(2, 1); },
     f => { f.journey.declined.receipt.results[3]!.recipeId = csv.recipes.C3[0]; },
     f => { f.journey.declined.receipt.results[3]!.status = "unavailable"; },
