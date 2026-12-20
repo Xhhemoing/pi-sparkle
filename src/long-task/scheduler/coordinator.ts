@@ -244,7 +244,7 @@ export class GoalCoordinator {
     const failed = [...new Set([...unchecked.map((clause) => clause.clauseId),
       ...check.results.filter((result) => result.status !== "pass").map((result) => result.clauseId)])];
     if (check.attemptId !== run.attemptId || check.phase !== "pre-apply" || !nonempty(check.checkRunId) ||
-        !nonempty(check.checkedHeadOrCandidate) || check.allPassed !== true || failed.length > 0) {
+        check.checkedHeadOrCandidate !== receipt.candidatePath || check.allPassed !== true || failed.length > 0) {
       return this.failure(item, attempt, "refused", "check-refused", failed.length === 0 ? "Pre-apply checks were not confirmed"
         : `Pre-apply checks refused goal clauses ${failed.join(", ")}`);
     }

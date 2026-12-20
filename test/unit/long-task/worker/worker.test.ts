@@ -575,6 +575,30 @@ describe("Module C: IsolatedWorkerPod & CSV Demo Fake Worker", () => {
     }
   });
 
+  it("cancellation cannot settle a handler still running after the grace period", async () => {
+    const tempRoot = await createTempDir("cancel-pending");
+    const controller = new AbortController();
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => { finish = resolve; });
+    try {
+      const pod = new IsolatedWorkerPod(async ({ reportCost }) => {
+        reportCost({ state: "known", micros: 7 });
+        controller.abort();
+        await pending;
+        return { reportSummary: "finished later" };
+      });
+      const fixture = await createCsvDemoFixtureRepo(tempRoot);
+      const receipt = await pod.runWorker(makeRunInput({ repoPath: tempRoot, baseHead: fixture.initialHead }), controller.signal);
+      assert.equal(receipt.status, "cancelled");
+      assert.equal(receipt.candidatePath, null);
+      assert.equal(receipt.effectsSettled, false);
+      assert.deepEqual(receipt.cost, { state: "unknown", observedMicros: 7, reservedMicros: 500_000 });
+    } finally {
+      finish();
+      await rm(tempRoot, { recursive: true, force: true });
+    }
+  });
+
   it("6) preserves unknown-cost reporting truthfully and complies with ADR-008 (zero cryptographic hash primitives)", async () => {
     const tempRoot = await createTempDir("unknown-cost");
     try {

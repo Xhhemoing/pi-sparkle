@@ -12,6 +12,7 @@ import type {
   HostCapabilityPorts, LiveGoalStepApproval, RunInput, RunReceipt, WorkItem, WorkerPodPort
 } from "../../../../src/long-task/contracts/index.js";
 import { GoalCoordinator, lookupActionByIdempotencyKey, selectNextItem } from "../../../../src/long-task/scheduler/index.js";
+import { IsolatedWorkerPod } from "../../../../src/long-task/worker/index.js";
 
 const csv = CSV_DEMO_V1;
 const goalHash = "approved-csv-v1";
@@ -145,6 +146,44 @@ test("checks GoalCard approval again after verification and before apply admissi
   assert.equal((await coordinator.runNext(run)).status, "refused");
   assert.equal(applyCalls.length, 0);
   assert.deepEqual(await ledger.list(), []);
+});
+
+test("pre-apply refuses a passing check for a different candidate on the same attempt", async (t) => {
+  const { coordinator, applyCalls, ledger } = await fixture(t, {
+    integrator: { verifyCandidate: async (input) => ({
+      ...check(input), checkedHeadOrCandidate: input.candidatePath + "-other"
+    }) }
+  });
+  const result = await coordinator.runNext(run);
+  assert.equal(result.status, "refused");
+  assert.equal(result.item?.lastFailureClass, "check-refused");
+  assert.equal(applyCalls.length, 0);
+  assert.deepEqual(await ledger.list(), []);
+});
+
+test("cancelled pod reporting unsettled effects pauses the first attempt and retains known cost", async (t) => {
+  const controller = new AbortController();
+  const worker = new IsolatedWorkerPod(async () => {
+    controller.abort();
+    return { outcome: "failed", reportSummary: "still settling", effectsSettled: false, cost: { state: "known", micros: 3 } };
+  });
+  const { coordinator, applyCalls, ledger } = await fixture(t, { worker });
+  const result = await coordinator.runNext({ ...run, signal: controller.signal });
+  assert.equal(result.status, "paused-needs-human");
+  assert.equal(result.item?.attemptsUsed, 1);
+  assert.equal(coordinator.budget.knownMicros, 3);
+  assert.equal(applyCalls.length, 0);
+  assert.deepEqual(await ledger.list(), []);
+});
+
+test("missing pod cost after execution keeps the full reservation", async (t) => {
+  const worker = new IsolatedWorkerPod(async () => ({ outcome: "failed", reportSummary: "cost unavailable" }));
+  const { coordinator } = await fixture(t, { worker });
+  const result = await coordinator.runNext(run);
+  assert.equal(result.item?.lastFailureClass, "worker-error");
+  assert.equal(coordinator.budget.unknownCount, 1);
+  assert.equal(coordinator.budget.reservedMicros, run.maxCostMicros);
+  assert.equal(coordinator.budget.remainingMicros, 20 - run.maxCostMicros);
 });
 
 test("CSV W1 applies with durable audit linkage, W2 is refused on hidden C3 and its fixed candidate applies", async (t) => {

@@ -215,7 +215,7 @@ function boundedSummary(raw: string, fallback: string, maxChars: number): string
 
 function normalizeCostObservation(cost: CostObservation | undefined, maxCostMicros: number): CostObservation {
   if (cost === undefined) {
-    return { state: "known", micros: 0 };
+    return { state: "unknown", reservedMicros: maxCostMicros };
   }
   if (cost.state === "known") {
     if (!Number.isFinite(cost.micros) || cost.micros < 0) {
@@ -533,10 +533,7 @@ async function safeRemoveWorkspace(workspacePath: string): Promise<boolean> {
 }
 
 function sleepBrief(ms: number): Promise<void> {
-  return new Promise((resolve) => {
-    const t = setTimeout(resolve, ms);
-    t.unref();
-  });
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 export class IsolatedWorkerPod implements WorkerPodPort {
@@ -649,9 +646,9 @@ export class IsolatedWorkerPod implements WorkerPodPort {
     const safeSettledPromise = handlerPromise.then(
       (res) => {
         if (res.cost !== undefined) recordedCost = res.cost;
-        return res;
+        return res.effectsSettled ?? true;
       },
-      () => undefined
+      () => true
     );
 
     let handlerResult: WorkerHandlerResult | undefined;
@@ -669,7 +666,8 @@ export class IsolatedWorkerPod implements WorkerPodPort {
     }
 
     if (timedOut || externallyAborted) {
-      await Promise.race([safeSettledPromise, sleepBrief(ABORT_SETTLE_GRACE_MS)]);
+      const settled = await Promise.race([safeSettledPromise, sleepBrief(ABORT_SETTLE_GRACE_MS)]);
+      const cost = normalizeCostObservation(handlerResult?.cost ?? recordedCost, input.maxCostMicros);
       const cleanupOk = await safeRemoveWorkspace(workspacePath);
       void safeSettledPromise.then(async () => {
         await safeRemoveWorkspace(workspacePath);
@@ -686,8 +684,11 @@ export class IsolatedWorkerPod implements WorkerPodPort {
         candidatePath: null,
         candidateSignature: null,
         reportSummary: boundedSummary(handlerResult?.reportSummary ?? "", defaultMsg, maxSummary),
-        cost: normalizeCostObservation(handlerResult?.cost ?? recordedCost, input.maxCostMicros),
-        effectsSettled: cleanupOk,
+        // A still-running handler can only report a partial cost.
+        cost: settled === undefined && cost.state === "known"
+          ? { state: "unknown", observedMicros: cost.micros, reservedMicros: input.maxCostMicros }
+          : cost,
+        effectsSettled: settled === true && cleanupOk,
         failureClass
       };
     }
