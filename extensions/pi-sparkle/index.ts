@@ -2,7 +2,7 @@ import { prepareApprovedResources, type ApprovedResourcesProvider } from "../../
 import { captureThinkingBudgets } from "../../src/pi-adapter/thinking-budgets.js";
 import { captureNativeTaskCommand, createNativeTaskSession, runNativeTaskCommand, snapshotNativeTaskCommandOptions,
   type NativeTaskCommandOptions } from "../../src/pi-adapter/native-task-command.js";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { parseCandidateCommandArgs, parseCandidateDisposalArgs } from "../../src/native/command-args.js";
 import { Type } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -344,6 +344,36 @@ function initializeSparkleExtension(pi: ExtensionAPI, options: SparkleExtensionO
       }
     }
   });
+  let deliveryPanel: { close(): void } | undefined;
+  let deliveryRequest = 0;
+  pi.registerCommand("sparkle-delivery", {
+    description: "只读验收台 · /sparkle-delivery <D 联调包根目录>",
+    handler: async (args, ctx) => {
+      if (closed) throw new Error("Sparkle session is shut down");
+      if (!ctx.hasUI) return;
+      // Invalidate the previous view even if the next export is missing or unreadable.
+      const request = ++deliveryRequest;
+      deliveryPanel?.close();
+      deliveryPanel = undefined;
+      const root = args.trim().replace(/^(["'])(.*)\1$/, "$2");
+      if (!root.trim() || root.startsWith("--")) {
+        ctx.ui.notify("用法：/sparkle-delivery <D 联调包根目录>", "info");
+        return;
+      }
+      const current = () => !closed && request === deliveryRequest && !ctx.signal?.aborted;
+      try {
+        const { createDeliveryPanel, readHandoff } = await import("../../src/long-task/cli/index.js");
+        if (!current()) return;
+        const view = await readHandoff(resolve(ctx.cwd, root));
+        if (!current()) return;
+        const panel = createDeliveryPanel(ctx);
+        deliveryPanel = panel;
+        await panel.show(view);
+      } catch {
+        if (current()) ctx.ui.notify("无法展示 D 联调包，请核对目录和校验清单。结果未知，待核对", "error");
+      }
+    }
+  });
   pi.registerCommand("sparkle-status", {
     description: "Show native Sparkle delegation status",
     handler: async (_args, ctx) => {
@@ -358,6 +388,7 @@ function initializeSparkleExtension(pi: ExtensionAPI, options: SparkleExtensionO
       // Start native cancellation immediately; a failed conversation must not skip it.
       const native = session?.shutdown();
       const tasks = taskSession?.then(current => current.shutdown());
+      deliveryPanel?.close();
       const results = await Promise.allSettled([...pending, ...(native === undefined ? [] : [native]), ...(tasks === undefined ? [] : [tasks])]);
       const failures = results.filter((result): result is PromiseRejectedResult => result.status === "rejected");
       if (failures.length > 0) throw new AggregateError(failures.map((result) => result.reason), "Sparkle shutdown observed failed operations");

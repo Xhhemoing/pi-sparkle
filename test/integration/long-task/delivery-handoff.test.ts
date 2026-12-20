@@ -2,8 +2,9 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { test } from "node:test";
+import { main } from "../../../src/cli/main.js";
 import { CSV_DEMO_V1 as csv } from "../../../src/long-task/contracts/index.js";
 import { goalApplyIdempotencyKey } from "../../../src/long-task/scheduler/apply-ledger.js";
 import { createDeliveryPanel, deliveryCommand, projectHandoff, readHandoff, renderDelivery } from "../../../src/long-task/cli/index.js";
@@ -72,11 +73,8 @@ function fixture() {
         allPassed: true, results: ["C1", "C2", "C3"].map(clauseId => ({ clauseId, status: "pass" })) } } };
 }
 
-test("D handoff: separate cases with the same key, clause aggregate and fresh manual trial", async t => {
-  const dir = await mkdtemp(join(tmpdir(), "联调 D "));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  await mkdir(join(dir, "data"));
-  const { preMerge, sample: info, ...rest } = fixture();
+async function writeHandoff(dir: string, { preMerge, sample: info, ...rest }: ReturnType<typeof fixture>) {
+  await mkdir(join(dir, "data"), { recursive: true });
   const files = { ...rest, "pre-merge": preMerge };
   const sums = [`${info.sha256}  data/sample.csv`];
   for (const [key, value] of Object.entries(files)) {
@@ -86,6 +84,14 @@ test("D handoff: separate cases with the same key, clause aggregate and fresh ma
   }
   await writeFile(join(dir, "SHA256SUMS"), sums.join("\n"));
   await writeFile(join(dir, "data/sample.csv"), sample);
+}
+
+test("D handoff: separate cases with the same key, clause aggregate and fresh manual trial", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "联调 D "));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const data = fixture();
+  const info = data.sample;
+  await writeHandoff(dir, data);
   const out: string[] = [], errors: string[] = [];
   const io = { stdout: (s: string) => out.push(s), stderr: (s: string) => errors.push(s) };
   assert.equal(await deliveryCommand(["--handoff", dir], io), 0, errors.join());
@@ -112,6 +118,73 @@ test("D handoff: separate cases with the same key, clause aggregate and fresh ma
   assert.equal(await deliveryCommand(["--handoff", dir], io), 1);
   assert.match(errors.at(-1)!, /结果未知，待核对/);
   assert.equal(out.length, 1);
+});
+
+test("public delivery route distinguishes rendering from verification, IO and usage errors", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "联调 D "));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const out: string[] = [], errors: string[] = [];
+  const io = { stdout: (s: string) => out.push(s), stderr: (s: string) => errors.push(s) };
+  const args = ["delivery", "--handoff", dir];
+  const data = fixture();
+  await writeHandoff(dir, data);
+  assert.equal(await main(args, io), 0);
+  assert.equal(out.pop(), renderDelivery(await readHandoff(dir)) + "\n");
+  data.preMerge.checkReceipt.checkRunId = "stale";
+  await writeHandoff(dir, data);
+  assert.equal(await main(args, io), 0);
+  const stale = out.pop()!;
+  assert.match(stale, /重新检查/);
+  assert.doesNotMatch(stale, /预合并检查通过|C4 待验/);
+  assert.deepEqual(errors, []);
+  await writeFile(join(dir, "data/sample.csv"), Buffer.alloc(sample.length));
+  assert.equal(await main(args, io), 1);
+  assert.match(errors.pop()!, /结果未知，待核对\n$/);
+  assert.equal(await main([...args, "--trial", "old.json"], io), 2);
+  assert.match(errors.pop()!, /只读验收台/);
+  assert.deepEqual(out, []);
+  assert.equal(await main(["delivery", "--help"], io), 0);
+  assert.match(out.pop()!, /pi-sparkle delivery/);
+  assert.equal(await main(["help"], io), 0);
+  assert.match(out.pop()!, /pi-sparkle delivery/);
+});
+
+test("Pi user command opens the same handoff as the CLI and clears a stale panel", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "联调 D "));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await writeHandoff(dir, fixture());
+  const loader = new URL("./core/extensions/loader.js", import.meta.resolve("@earendil-works/pi-coding-agent"));
+  const { loadExtensions } = await import(loader.href);
+  const loaded = await loadExtensions([join(process.cwd(), "extensions/pi-sparkle/index.ts")], dirname(dir));
+  assert.deepEqual(loaded.errors, []);
+  const extension = loaded.extensions[0];
+  const command = extension.commands.get("sparkle-delivery");
+  assert.ok(command);
+  const pages: string[] = [], notices: string[] = [];
+  let visible = false;
+  const ctx = { cwd: dirname(dir), hasUI: true, ui: {
+    setWidget(key: string, lines?: string[]) {
+      assert.equal(key, "sparkle-delivery");
+      visible = !!lines;
+      if (lines) pages.push(...lines.slice(1));
+    },
+    async select(_title: string, options: string[]) { return options.find(o => o === "下一页"); },
+    notify(message: string) { notices.push(message); }
+  } };
+  await command.handler(basename(dir), { ...ctx, hasUI: false });
+  assert.deepEqual(pages, []);
+  await command.handler(`"${basename(dir)}"`, ctx);
+  assert.equal(pages.join("\n"), renderDelivery(await readHandoff(dir)));
+  assert.equal(visible, true);
+  await command.handler("missing-private-path", ctx);
+  assert.equal(visible, false);
+  assert.match(notices.at(-1)!, /结果未知/);
+  assert.doesNotMatch(notices.at(-1)!, /missing-private-path/);
+  await command.handler(basename(dir), ctx);
+  assert.equal(visible, true);
+  await extension.handlers.get("session_shutdown")[0]();
+  assert.equal(visible, false);
+  await assert.rejects(command.handler(basename(dir), ctx), /shut down/);
 });
 
 test("D handoff: conflicting bindings and incomplete pre-merge exports cannot confirm delivery", () => {

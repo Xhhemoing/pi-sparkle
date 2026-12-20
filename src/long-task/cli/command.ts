@@ -8,6 +8,7 @@ import { projectHistory } from "./delivery-history.js";
 import { renderDelivery, renderProgress } from "./delivery-ui.js";
 
 const help = `只读验收台（本地联调）
+  pi-sparkle delivery --handoff <D 联调包根目录>
   pnpm exec tsx src/long-task/cli/standalone.ts --evidence <导出.json> [--ledger <账本导出.json>] [--trial <真人答复.json>]
   --goal <任务单.json>  预览 A 的 v1.1 GoalCard、起草结果、待回答问题或手工样例
   --progress <导出.json> [--ledger <账本导出.json>]  仅显示一行调度和工地进度

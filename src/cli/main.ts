@@ -200,6 +200,7 @@ Usage:
   pi-sparkle init --task [--dir <path>] [--force] [--json]
   pi-sparkle go "<objective>" [--mode fast|thorough] [--review] [--project <dir>] [--executor pi|fake] [--state-root <dir>] [--dry-run] [--json]
   pi-sparkle morning [--state-root <dir>] [--project <dir>] [--limit 10] [--json]
+  pi-sparkle delivery --handoff <dir> | --help  (read-only)
   pi-sparkle preflight <task.json> --project <path> [--state-root <dir>] [--json]
   pi-sparkle task verdict --artifact <existing.json> [--apply-record <existing.json>] --json|--markdown
   pi-sparkle task run <task.json|yaml> --project <path> --executor pi [--state-root <dir>] [--review] [--json]
@@ -2370,6 +2371,13 @@ export async function main(argv: string[], io: CliIo = defaultIo, runtime?: CliR
       case "morning": {
         const { morningCommand } = await import("./go-morning.js");
         return await morningCommand(rest, io);
+      }
+      case "delivery": {
+        const { deliveryCommand } = await import("../long-task/cli/index.js");
+        return await deliveryCommand(rest, {
+          stdout: text => io.stdout(`${text}\n`),
+          stderr: text => io.stderr(`${text}\n`)
+        });
       }
       case "inspect":
         return await inspectCommand(rest, io);
