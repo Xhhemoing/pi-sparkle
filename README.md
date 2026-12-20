@@ -69,6 +69,7 @@ The replay condenses real JSON results from the offline Node/YAML example (deter
 | `pnpm cli go "<objective>" [--mode fast\|thorough] [--review] [--project <dir>] [--executor pi\|fake] [--dry-run] [--json]` | Auto-probe Git status and `package.json`/`Cargo.toml`/`pyproject.toml` checks, build a minimal `TaskSpec`, run inside an isolated candidate (retained by default; `--review` prompts interactively on TTY), and log a summary to `<state-root>/morning-log.jsonl` without automatic source mutation |
 | `pnpm cli morning [--state-root <dir>] [--project <dir>] [--limit 10] [--json]` | Read `morning-log.jsonl` and print a concise human digest (status badge, objective, check result, and one-step `apply`/`discard` hint) |
 | `pnpm cli delivery --handoff "<dir>"` or Pi `/sparkle-delivery "<dir>"` | Open a local D export containing `SHA256SUMS` and `data/`. Pi resolves relative paths from the session directory. Exit 0 means the report rendered, including refused or unknown outcomes. The viewer cannot approve, record a trial or merge. See `pnpm cli delivery --help` for other inputs. |
+| Pi `/sparkle-owner` | Available only with a trusted owner host. Approve the selected task, then in separate visits record the CSV trial and the delivery decision. The command takes no arguments. Recording acceptance never runs Git or merges a branch. |
 | `pnpm cli preflight <task.json> --project <repo> [--state-root <dir>] [--json]` | Actual zero-model preparation and base checks in an isolated candidate; private evidence, truthful settlement and cleanup, no source apply. [Current TaskSpec limits](docs/taskspec.md) |
 | `pnpm cli task run <task-file> --project <repo> --executor pi [--review] [--json]` | Execute through configured Pi with scoped tools and independent acceptance; retain by default, or explicitly apply/discard during the same-process review. [Execution and recovery limits](docs/taskspec.md#run-with-configured-pi-from-the-cli) |
 | `pnpm cli task verdict --artifact <json> [--apply-record <json>] --json\|--markdown` | Read bounded historical evidence without rerunning checks or applying changes. Missing evidence stays explicit; raw checker details stay private. [Historical Verdict](docs/taskspec.md#read-a-historical-verdict) |
@@ -110,6 +111,22 @@ the explicit research composition through the same command implementation;
 `pnpm exec tsx lab/cli.ts --help`. Lab source and compiled modules remain in the
 same package for compatibility. Existing explicit `--track` and `adapt` commands
 retain their research behavior and approval rules.
+
+### Connect the owner command
+
+The embedding application passes `createSparkleExtension({ owner })` a host built with
+[`createOwnerHost`](src/long-task/goal/owner-host.ts). Keep its absolute state directory private
+and outside worker control. The host's `current()` authenticates the operator and returns the
+selected A draft. Return `null` when authorization is unavailable. The command never takes
+identity or consent from a file, a chat message or model parameters.
+
+After approval, `owner.coordinator(ports)` uses the approved card for dispatch. For CSV trials,
+the optional `delivery()` provider must independently verify settled writes and return live
+branch heads, the matching pre-merge check and the trusted path and digest for `sample.csv`.
+Leave it absent until that evidence is available. Reopen with the same private directory to
+read `owner.read()` for the current selection. Pass only its `trial` field to the read-only viewer.
+See the [Pi interaction test](test/integration/long-task/owner-host.test.ts) and
+[isolated CSV integration](test/integration/long-task/bc-csv-integration.test.ts) for examples.
 
 ## License
 

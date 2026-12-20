@@ -7,16 +7,19 @@ import { test } from "node:test";
 import { ActionLedger } from "../../../src/development/action-ledger.js";
 import {
   CSV_DEMO_V1,
-  type ApprovalLookupPort,
-  type GoalCard,
+  type CheckReceipt,
   type GoalIntegratorPort,
   type WorkItem
 } from "../../../src/long-task/contracts/index.js";
 import {
-  GoalCoordinator,
+  type GoalRunResult,
   goalApplyIdempotencyKey,
   lookupActionByIdempotencyKey
 } from "../../../src/long-task/scheduler/index.js";
+import { projectDelivery } from "../../../src/long-task/cli/index.js";
+import { delivered } from "../../../src/long-task/goal/goal-delivery.js";
+import type { GoalCard } from "../../../src/long-task/goal/goal-card.js";
+import { createOwnerHost } from "../../../src/long-task/goal/owner-host.js";
 import {
   createCsvDemoFakeWorker,
   createCsvDemoFixtureRepo,
@@ -48,7 +51,7 @@ test("B + C CSV end-to-end integration: W1 applied, W2 bad refused on C3, W2 fix
       nonGoals: [],
       autoIntegrateInGoalBranch: true,
       budgetMicros: CSV_DEMO_V1.defaultBudgetMicros,
-      deadlineUtc: "2026-12-06T12:00:00.000Z",
+      deadlineUtc: new Date(Date.now() + 3_600_000).toISOString(),
       clauses: [
         {
           clauseId: "C1",
@@ -85,22 +88,10 @@ test("B + C CSV end-to-end integration: W1 applied, W2 bad refused on C3, W2 fix
       ]
     };
 
-    const goalHash = "goal_v1_csv_approved_fixture";
-    const approvalLookup: ApprovalLookupPort = {
-      async getApproval(goalId, version, hash) {
-        if (goalId === goal.goalId && version === goal.version && hash === goalHash) {
-          return {
-            goalId,
-            version,
-            goalHash: hash,
-            entryPointId: "cli:host-confirm",
-            approvedAtUtc: "2026-12-06T07:00:00.000Z",
-            approverId: "owner"
-          };
-        }
-        return null;
-      }
-    };
+    const draft = delivered(goal, { goalId: goal.goalId, version: goal.version, status: "草案",
+      clauseIds: goal.clauses.map(c => c.clauseId), openQuestions: [], rejectReasons: [] });
+    const host = () => createOwnerHost({ directory: join(root, "host-state"),
+      current: async () => ({ actorId: "test-operator", draft }) });
 
     const items: WorkItem[] = [
       {
@@ -142,6 +133,7 @@ test("B + C CSV end-to-end integration: W1 applied, W2 bad refused on C3, W2 fix
     );
 
     let checkCounter = 0;
+    let lastCheck: CheckReceipt;
     const integrator: GoalIntegratorPort = {
       async verifyCandidate(input) {
         checkCounter += 1;
@@ -157,7 +149,7 @@ test("B + C CSV end-to-end integration: W1 applied, W2 bad refused on C3, W2 fix
             summary: run.passed ? `check ${recipeId} passed` : (run.stderr || run.stdout || `check ${recipeId} failed`)
           });
         }
-        return {
+        lastCheck = {
           checkRunId,
           attemptId: input.attemptId,
           checkedHeadOrCandidate: input.candidatePath,
@@ -165,6 +157,7 @@ test("B + C CSV end-to-end integration: W1 applied, W2 bad refused on C3, W2 fix
           allPassed: results.every((entry) => entry.status === "pass"),
           results
         };
+        return lastCheck;
       },
 
       async applyToGoal(request) {
@@ -235,15 +228,15 @@ test("B + C CSV end-to-end integration: W1 applied, W2 bad refused on C3, W2 fix
     };
 
     const ledger = new ActionLedger(ledgerDir, { completedCheckArchive: true });
-    const coordinator = new GoalCoordinator({
-      goal,
-      goalHash,
-      items,
-      approvalLookup,
-      worker,
-      integrator,
-      ledger
-    });
+    const ports = { items, worker, integrator, ledger };
+    await assert.rejects(host().coordinator(ports));
+    await host().review({ confirm: async () => true, select: async () => assert.fail("approval only"), notify() {} });
+    const coordinator = await host().coordinator(ports);
+    const reported = async (runResult: GoalRunResult, receipt = lastCheck) => projectDelivery({
+      goal, goalHash: draft.goalHash, goalId: goal.goalId, goalVersion: goal.version, items: coordinator.items,
+      runResult, itemId: runResult.item?.itemId, attemptId: receipt.attemptId, checkReceipt: receipt,
+      ledger: { actions: await ledger.list() }
+    }).write?.state;
 
     // Act 1: W1 passes real C1 + C3 (public + hidden) and integrates onto goal/csv-export.
     const w1Result = await coordinator.runNext({
@@ -267,6 +260,7 @@ test("B + C CSV end-to-end integration: W1 applied, W2 bad refused on C3, W2 fix
     assert.equal(w1Stored.checkRunId, "ck_bc_int_1");
     assert.equal(w1Stored.targetKind, "goal-branch");
     assert.equal(w1Stored.newHead, w1Head);
+    assert.equal(await reported(w1Result), "applied");
 
     // Act 2: W2 attempt #1 swaps amount/status -> real C3 check fails -> goal branch stays at w1Head.
     const w2BadResult = await coordinator.runNext({
@@ -276,6 +270,8 @@ test("B + C CSV end-to-end integration: W1 applied, W2 bad refused on C3, W2 fix
     });
     assert.equal(w2BadResult.status, "refused");
     assert.equal(w2BadResult.item?.itemId, "W2");
+    assert.equal(await reported(w2BadResult), "intercepted");
+    assert.equal((await ledger.list()).length, 1);
     assert.equal(git(repoDir, ["rev-parse", CSV_DEMO_V1.goalBranchRef]), w1Head);
 
     // Act 3: W2 attempt #2 (fixed candidate) passes all 4 real checks -> integrates onto goal/csv-export.
@@ -298,6 +294,9 @@ test("B + C CSV end-to-end integration: W1 applied, W2 bad refused on C3, W2 fix
     assert.equal(w2Stored.checkRunId, "ck_bc_int_3");
     assert.equal(w2Stored.previousHead, w1Head);
     assert.equal(w2Stored.newHead, w2Head);
+    assert.equal(await reported(w2FixedResult), "applied");
+    assert.equal(await reported(w2FixedResult, { ...lastCheck!, checkRunId: "ck_bc_int_1" }), "unknown");
+    assert.equal(await reported(w2FixedResult), "applied");
   } finally {
     await rm(root, { recursive: true, force: true });
   }

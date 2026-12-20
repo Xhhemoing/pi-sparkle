@@ -70,6 +70,7 @@ async function prepareApply(request: GoalApplyRequest, plannedNewHead: string): 
 }
 
 interface FixtureOptions {
+  readonly nowMs?: () => number;
   readonly items?: readonly WorkItem[];
   readonly goal?: Partial<GoalCard>;
   readonly approvalLookup?: ApprovalLookupPort;
@@ -103,6 +104,7 @@ async function fixture(t: TestContext, options: FixtureOptions = {}) {
     observeGitApplyState: async () => assert.fail("unexpected reconciliation"), ...options.integrator
   };
   const config = {
+    nowMs: options.nowMs ?? (() => Date.parse(approval.approvedAtUtc)),
     goal, goalHash, items: options.items ?? [item("w1")], ledger,
     approvalLookup: options.approvalLookup ?? { getApproval: async () => approval },
     worker: { runWorker: async (input: RunInput, signal?: AbortSignal) => {
@@ -132,6 +134,133 @@ test("B-C1 rejects missing, mismatched, blank and step-only GoalCard approvals b
     assert.equal(workerCalls.length, 0);
     assert.deepEqual(await ledger.list(), []);
   }
+});
+
+test("an invalid or elapsed deadline cannot consume an attempt or reserve budget", async (t) => {
+  for (const deadlineUtc of ["not-a-date", "2026-12-05T23:59:59.999Z", approval.approvedAtUtc]) {
+    const f = await fixture(t, { goal: { deadlineUtc } });
+    const before = f.coordinator.budget;
+    const result = await f.coordinator.runNext(run);
+    assert.equal(result.status, "refused");
+    assert.match(result.reason ?? "", /deadline/i);
+    assert.equal(f.workerCalls.length, 0);
+    assert.equal(f.coordinator.items[0]?.attemptsUsed, 0);
+    assert.deepEqual(f.coordinator.budget, before);
+    assert.deepEqual(await f.ledger.list(), []);
+  }
+});
+
+test("goal deadline cancels the worker signal even during workspace preparation", async (t) => {
+  let now = Date.parse(approval.approvedAtUtc);
+  let observed = false;
+  const f = await fixture(t, {
+    nowMs: () => now, goal: { deadlineUtc: new Date(now + 250).toISOString() },
+    worker: { runWorker: async (input, signal) => {
+      now += 250;
+      t.mock.timers.tick(250);
+      observed = signal?.aborted === true;
+      return candidate(input, { status: "cancelled", candidatePath: null, candidateSignature: null, cost: { state: "known", micros: 0 } });
+    } }
+  });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const result = await f.coordinator.runNext({ ...run, signal: new AbortController().signal });
+  assert.equal(observed, true);
+  assert.equal(result.status, "refused");
+  assert.equal(f.applyCalls.length, 0);
+  assert.equal(f.coordinator.budget.remainingMicros, 20);
+});
+
+test("worker timeout reflects the time left after approval lookup", async (t) => {
+  let now = Date.parse(approval.approvedAtUtc);
+  const f = await fixture(t, {
+    nowMs: () => now, goal: { deadlineUtc: new Date(now + 400).toISOString() },
+    approvalLookup: { getApproval: async () => { now += 100; return approval; } }
+  });
+  assert.equal((await f.coordinator.runNext(run)).status, "integrated");
+  assert.equal(f.workerCalls[0]?.timeoutMs, 300);
+});
+
+for (const stop of ["cancel", "expire"] as const) {
+  test(`${stop} during verification skips expert approval and admission`, async (t) => {
+    const controller = new AbortController();
+    let now = Date.parse(approval.approvedAtUtc);
+    let prompts = 0;
+    const f = await fixture(t, {
+      nowMs: () => now, goal: { deadlineUtc: new Date(now + 1000).toISOString(), autoIntegrateInGoalBranch: false },
+      integrator: { verifyCandidate: async (input) => {
+        if (stop === "cancel") controller.abort();
+        else now += 1000;
+        return check(input);
+      } },
+      hostCapabilities: { issueLiveGoalStepApproval: async (input) => { prompts++; return liveApproval(input); } }
+    });
+    const result = await f.coordinator.runNext({ ...run, signal: controller.signal });
+    assert.equal(prompts, 0);
+    assert.equal(result.status, "refused");
+    assert.equal(f.coordinator.budget.knownMicros, 2);
+    assert.equal(f.applyCalls.length, 0);
+    assert.deepEqual(await f.ledger.list(), []);
+  });
+
+  for (const phase of ["before", "during"] as const) {
+    test(`${stop} ${phase} the durable checkpoint prevents Git mutation`, async (t) => {
+      const controller = new AbortController();
+      let now = Date.parse(approval.approvedAtUtc);
+      let writes = 0;
+      function interrupt() {
+        if (stop === "cancel") controller.abort();
+        else now += 1000;
+      }
+      const f = await fixture(t, {
+        nowMs: () => now, goal: { deadlineUtc: new Date(now + 1000).toISOString() },
+        integrator: { applyToGoal: async (request) => {
+          if (phase === "before") interrupt();
+          await prepareApply(request, "head-1");
+          writes++;
+          return { ...applyFields(request), status: "applied", previousHead: request.candidateBaseHead, newHead: "head-1" };
+        } }
+      });
+      const checkpoint = f.ledger.checkpoint.bind(f.ledger);
+      t.mock.method(f.ledger, "checkpoint", async (...args: Parameters<typeof checkpoint>) => {
+        const claim = await checkpoint(...args);
+        if (phase === "during") interrupt();
+        return claim;
+      });
+      const result = await f.coordinator.runNext({ ...run, signal: controller.signal });
+      assert.equal(f.applyCalls.length, 1);
+      assert.equal(writes, 0);
+      assert.equal(result.status, phase === "before" ? "refused" : "paused-needs-human");
+      const records = await new ActionLedger(f.directory).list();
+      assert.deepEqual(records.map(record => record.state), [phase === "before" ? "failed" : "needs-reconciliation"]);
+    });
+  }
+}
+
+test("expiry during the final approval lookup does not open a write action", async (t) => {
+  let now = Date.parse(approval.approvedAtUtc);
+  const f = await fixture(t, {
+    nowMs: () => now, goal: { deadlineUtc: new Date(now + 200).toISOString() },
+    approvalLookup: { getApproval: async () => { now += 100; return approval; } }
+  });
+  const result = await f.coordinator.runNext(run);
+  assert.equal(result.status, "refused");
+  assert.equal(f.workerCalls.length, 1);
+  assert.equal(f.applyCalls.length, 0);
+  assert.deepEqual(await f.ledger.list(), []);
+});
+
+test("expiry while admitting the action stops before calling the integrator", async (t) => {
+  let now = Date.parse(approval.approvedAtUtc);
+  const f = await fixture(t, { nowMs: () => now, goal: { deadlineUtc: new Date(now + 100).toISOString() } });
+  const admit = f.ledger.admit.bind(f.ledger);
+  t.mock.method(f.ledger, "admit", async (...args: Parameters<typeof admit>) => {
+    const claim = await admit(...args);
+    now += 100;
+    return claim;
+  });
+  assert.equal((await f.coordinator.runNext(run)).status, "refused");
+  assert.equal(f.applyCalls.length, 0);
+  assert.deepEqual((await f.ledger.list()).map(record => record.state), ["failed"]);
 });
 
 test("checks GoalCard approval again after verification and before apply admission", async (t) => {

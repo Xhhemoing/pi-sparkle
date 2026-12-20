@@ -1,9 +1,10 @@
 import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, type Stats } from "node:fs";
 import {
   lstat,
   mkdir,
   mkdtemp,
+  open,
   readdir,
   readFile,
   realpath,
@@ -432,9 +433,30 @@ async function copySourceTreeSkippingGitAndSymlinks(
   return { files, directories };
 }
 
-async function scanWorkspaceAfterRun(workspacePath: string): Promise<PostRunScanResult> {
+// Do not let a file that grows after lstat turn a bounded scan into an unbounded read.
+async function readScannedFile(fullPath: string, expected: Stats): Promise<Buffer | undefined> {
+  const handle = await open(fullPath, "r");
+  try {
+    const matches = (st: Stats): boolean => st.isFile() && st.dev === expected.dev && st.ino === expected.ino &&
+      st.size === expected.size && st.mtimeMs === expected.mtimeMs;
+    if (!matches(await handle.stat())) return undefined;
+    const bytes = Buffer.allocUnsafe(expected.size);
+    let offset = 0;
+    while (offset < bytes.length) {
+      const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset);
+      if (bytesRead === 0) return undefined;
+      offset += bytesRead;
+    }
+    return matches(await handle.stat()) ? bytes : undefined;
+  } finally {
+    await handle.close();
+  }
+}
+
+async function scanWorkspaceAfterRun(workspacePath: string, maxFiles: number, maxBytes: number): Promise<PostRunScanResult> {
   const files = new Map<string, Buffer>();
   const directories = new Set<string>();
+  let remainingBytes = maxBytes;
 
   let rootStat;
   try {
@@ -476,7 +498,16 @@ async function scanWorkspaceAfterRun(workspacePath: string): Promise<PostRunScan
         await walk(fullPath, relPath);
         if (violation) return;
       } else if (st.isFile()) {
-        const bytes = await readFile(fullPath);
+        if (files.size >= maxFiles || st.size > remainingBytes) {
+          violation = true;
+          return;
+        }
+        const bytes = await readScannedFile(fullPath, st);
+        if (bytes === undefined) {
+          violation = true;
+          return;
+        }
+        remainingBytes -= bytes.length;
         files.set(relPath, bytes);
       } else {
         violation = true;
@@ -630,16 +661,19 @@ export class IsolatedWorkerPod implements WorkerPodPort {
       }
     }, input.timeoutMs);
 
-    const handlerPromise = Promise.resolve().then(() =>
-      this.handler({
+    const handlerPromise = Promise.resolve().then<WorkerHandlerResult>(() => {
+      if (controller.signal.aborted) {
+        return { reportSummary: "Worker cancelled before execution.", cost: { state: "known", micros: 0 } };
+      }
+      return this.handler({
         input,
         workspacePath,
         signal: controller.signal,
         reportCost(cost: CostObservation): void {
           recordedCost = cost;
         }
-      })
-    );
+      });
+    });
     const safeSettledPromise = handlerPromise.then(
       (res) => {
         if (res.cost !== undefined) recordedCost = res.cost;
@@ -716,7 +750,9 @@ export class IsolatedWorkerPod implements WorkerPodPort {
     }
 
     const cost = normalizeCostObservation(handlerResult.cost ?? recordedCost, input.maxCostMicros);
-    const scan = await scanWorkspaceAfterRun(workspacePath);
+    const scan = await scanWorkspaceAfterRun(workspacePath, maxFiles, maxBytes).catch((): PostRunScanResult => ({
+      violation: true, files: new Map(), directories: new Set()
+    }));
     const diffs = scan.violation ? [] : diffSnapshots(baseline.files, scan.files);
     const changedPaths = diffs.map((d) => d.path);
 

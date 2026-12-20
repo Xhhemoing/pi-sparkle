@@ -1,6 +1,7 @@
 import type { ActionLedger, ActionRecord } from "../../development/action-ledger.js";
 import { ActionAdmissionConflictError } from "../../development/action-ledger.js";
 import { DomainValidationError } from "../../domain/errors.js";
+import { isIsoTimestamp } from "../../domain/timestamp.js";
 import type {
   ApprovalLookupPort, CheckReceipt, CleanupGoalWorkspaceForceGrant, GoalCard, GoalClause, GoalIntegratorPort,
   HostCapabilityPorts, LiveGoalStepApproval, ObservedGitApplyState, RunInput, RunReceipt, WorkerPodPort, WorkItem
@@ -23,6 +24,7 @@ export interface GoalCoordinatorOptions {
   readonly ledger: ActionLedger;
   readonly hostCapabilities?: HostCapabilityPorts;
   readonly budgetLedger?: GoalBudgetLedger;
+  readonly nowMs?: () => number;
 }
 
 export interface RunNextInput {
@@ -60,6 +62,7 @@ interface LineageAttempt {
 }
 
 const NO_ATTEMPTS: LineageAttempt = { count: 0, retryAllowed: false };
+const MAX_TIMER_MS = 2_147_483_647;
 
 export class GoalCoordinator {
   private readonly goal: GoalCard;
@@ -94,6 +97,12 @@ export class GoalCoordinator {
   get items(): readonly WorkItem[] { return structuredClone([...this.work.values()]); }
   get budget(): GoalBudgetSnapshot { return this.budgetLedger.snapshot; }
 
+  private remainingMs(): number {
+    const now = (this.options.nowMs ?? Date.now)();
+    if (!Number.isSafeInteger(now) || !isIsoTimestamp(this.goal.deadlineUtc)) return 0;
+    return Math.max(0, Date.parse(this.goal.deadlineUtc) - now);
+  }
+
   async runNext(input: RunNextInput): Promise<GoalRunResult> {
     if (!nonempty(input.baseHead) || !isMicros(input.maxCostMicros) || !isMicros(input.timeoutMs) || input.timeoutMs === 0) {
       return { status: "refused", reason: "Invalid worker limits or base head" };
@@ -112,6 +121,9 @@ export class GoalCoordinator {
         reason: "Retry requires objective progress or a transient infrastructure failure" };
     }
     if (input.signal?.aborted === true) return { status: "refused", reason: "Worker dispatch cancelled" };
+    const remainingMs = this.remainingMs();
+    const timeoutMs = Math.min(input.timeoutMs, remainingMs, MAX_TIMER_MS);
+    if (timeoutMs === 0) return { status: "refused", reason: "Goal deadline invalid or elapsed" };
     const settleCost = this.budgetLedger.reserve(input.maxCostMicros);
     if (settleCost === undefined) return { status: "budget-exhausted", reason: "Insufficient unreserved goal budget" };
 
@@ -126,14 +138,20 @@ export class GoalCoordinator {
       goalId: this.goal.goalId, goalVersion: this.goal.version, itemId: item.itemId, lineageId: item.lineageId, attemptOrdinal: ordinal,
       kind: item.kind, baseHead: input.baseHead, repoPath: this.goal.repoPath, instruction: input.instruction ?? this.goal.userPrompt,
       contextFiles: [...input.contextFiles ?? []], allowedWritePaths: [...item.allowedWritePaths], protectedPaths: [...item.protectedPaths],
-      timeoutMs: input.timeoutMs, maxCostMicros: input.maxCostMicros
+      timeoutMs, maxCostMicros: input.maxCostMicros
     };
     try {
       let receipt: RunReceipt;
-      try { receipt = await this.options.worker.runWorker(structuredClone(run), input.signal); }
+      // The pod's own timeout starts after workspace preparation. Cover that interval too.
+      const deadline = new AbortController();
+      const signal = input.signal === undefined ? deadline.signal : AbortSignal.any([input.signal, deadline.signal]);
+      const timer = remainingMs <= MAX_TIMER_MS ? setTimeout(() => deadline.abort(), remainingMs) : undefined;
+      try { receipt = await this.options.worker.runWorker(structuredClone(run), signal); }
       catch {
         settleCost(undefined);
         return this.pause(item, attempt, "Worker stopped without a settled receipt");
+      } finally {
+        clearTimeout(timer);
       }
       if (receipt?.attemptId !== attemptId || receipt.kind !== item.kind) {
         settleCost(undefined);
@@ -141,7 +159,7 @@ export class GoalCoordinator {
       }
       settleCost(receipt.cost);
       if (receipt.effectsSettled !== true || receipt.status === "unknown") return this.pause(item, attempt, "Worker effects require settlement");
-      return await this.finishWorker(item, prior, run, receipt, input.signal);
+      return await this.finishWorker(item, prior, run, receipt, signal);
     } catch {
       return this.pause(item, attempt, "Goal attempt stopped without confirmed settlement");
     } finally {
@@ -220,7 +238,12 @@ export class GoalCoordinator {
     const attempt: LineageAttempt = { count: run.attemptOrdinal,
       retryAllowed: progress || receipt.failureClass === TRANSIENT_INFRASTRUCTURE_FAILURE,
       ...(signature === undefined ? {} : { signature }) };
-    if (signal?.aborted === true) return this.failure(item, attempt, "refused", "cancelled", "Goal attempt cancelled before apply");
+    const expired = () => this.remainingMs() === 0;
+    const stopped = () => signal?.aborted === true || expired();
+    const refuseStopped = () => signal?.aborted === true
+      ? this.failure(item, attempt, "refused", "cancelled", "Goal attempt cancelled before apply")
+      : this.failure(item, attempt, "refused", "deadline-elapsed", "Goal deadline elapsed before apply");
+    if (stopped()) return refuseStopped();
     if (item.kind !== "change" && receipt.status === "done" && receipt.candidatePath === null) {
       return { status: "ready", item: this.update(item, { status: "ready", attemptsUsed: attempt.count }) };
     }
@@ -239,6 +262,7 @@ export class GoalCoordinator {
     let check: CheckReceipt;
     try { check = await this.options.integrator.verifyCandidate(checkInput); }
     catch { return this.failure(item, attempt, "refused", "check-refused", "Candidate verification was unavailable"); }
+    if (stopped()) return refuseStopped();
     const unchecked = automated.filter((clause) => clause.checkIds.length === 0 || clause.checkIds.some((recipeId) =>
       !check.results.some((result) => result.clauseId === clause.clauseId && result.recipeId === recipeId && result.status === "pass")));
     const failed = [...new Set([...unchecked.map((clause) => clause.clauseId),
@@ -250,10 +274,12 @@ export class GoalCoordinator {
     }
 
     const stepApproval = this.goal.autoIntegrateInGoalBranch === true ? undefined : await this.requestStepApproval(run, check);
+    if (stopped()) return refuseStopped();
     if (this.goal.autoIntegrateInGoalBranch !== true && stepApproval === undefined) {
       return this.failure(item, attempt, "refused", "approval-refused", "Live goal step approval required");
     }
     if (!await this.approved()) return this.failure(item, attempt, "refused", "approval-refused", "Matching GoalCard approval required");
+    if (stopped()) return refuseStopped();
     const candidateWrite = receipt.candidateWriteActionId === undefined ? {} : { candidateWriteActionId: receipt.candidateWriteActionId };
     const binding: ApplyBinding = { targetKind: "goal-branch", targetRef: this.targetRef, previousHead: run.baseHead,
       checkRunId: check.checkRunId, ...candidateWrite, goalId: run.goalId, goalVersion: run.goalVersion, itemId: run.itemId,
@@ -265,7 +291,7 @@ export class GoalCoordinator {
         candidatePath: receipt.candidatePath, candidateBaseHead: run.baseHead, checkReceipt: check, ...candidateWrite,
         scopePolicy: { allowedWritePaths: [...item.allowedWritePaths], protectedPaths: [...item.protectedPaths] },
         ...(stepApproval === undefined ? {} : { stepApproval })
-      }, signal);
+      }, signal, expired);
       if (outcome.status === "unknown") return this.pause(item, attempt, outcome.reason);
       if (outcome.status === "refused") return this.failure(item, attempt, "refused", "apply-refused", outcome.reason);
       return { status: "integrated", item: this.integrated(item, attempt.count, outcome.newHead) };

@@ -575,6 +575,66 @@ describe("Module C: IsolatedWorkerPod & CSV Demo Fake Worker", () => {
     }
   });
 
+  it("does not start a worker cancelled during workspace preparation", async (t) => {
+    const root = await createTempDir("preparation-cancel");
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const repoPath = path.join(root, "repo");
+    const workspaceRoot = path.join(root, "workspaces");
+    await mkdir(repoPath);
+    await mkdir(workspaceRoot);
+    const controller = new AbortController();
+    let calls = 0;
+    const pod = new IsolatedWorkerPod(async () => {
+      calls++;
+      return { reportSummary: "unexpected dispatch", cost: { state: "known", micros: 9 } };
+    }, {
+      // Trigger a real signal between admission and dispatch without relying on a timer.
+      get workspaceRoot() {
+        controller.abort();
+        return workspaceRoot;
+      }
+    });
+    const receipt = await pod.runWorker(makeRunInput({ repoPath, baseHead: "fixture" }), controller.signal);
+    assert.equal(receipt.status, "cancelled");
+    assert.equal(calls, 0);
+    assert.equal(receipt.candidatePath, null);
+    assert.equal(receipt.effectsSettled, true);
+    assert.deepEqual(receipt.cost, { state: "known", micros: 0 });
+    assert.deepEqual(await readdir(workspaceRoot), []);
+  });
+
+  for (const [boundary, maxWorkspaceFiles, maxWorkspaceBytes] of [
+    ["file count", 1, 6], ["cumulative bytes", 2, 5], ["exact limits", 2, 6]
+  ] as const) {
+    it(`checks post-run workspace ${boundary} before releasing a candidate`, async (t) => {
+      const root = await createTempDir("post-run-size");
+      t.after(() => rm(root, { recursive: true, force: true }));
+      const repoPath = path.join(root, "repo");
+      const workspaceRoot = path.join(root, "workspaces");
+      await mkdir(repoPath);
+      await writeFile(path.join(repoPath, "base.txt"), "abc");
+      const pod = new IsolatedWorkerPod(async ({ workspacePath }) => {
+        await writeFile(path.join(workspacePath, "new.txt"), "中");
+        return { reportSummary: "wrote file", cost: { state: "known", micros: 9 } };
+      }, { workspaceRoot, maxWorkspaceFiles, maxWorkspaceBytes });
+      const receipt = await pod.runWorker(makeRunInput({
+        repoPath, baseHead: "fixture", contextFiles: [], allowedWritePaths: ["new.txt"]
+      }));
+      assert.deepEqual(receipt.cost, { state: "known", micros: 9 });
+      assert.equal(receipt.effectsSettled, true);
+      if (boundary === "exact limits") {
+        assert.equal(receipt.status, "candidate");
+        assert.deepEqual(receipt.changedPaths, ["new.txt"]);
+      } else {
+        assert.equal(receipt.status, "failed");
+        assert.equal(receipt.failureClass, "scope-violation");
+        assert.equal(receipt.candidatePath, null);
+        assert.equal(receipt.candidateSignature, null);
+        assert.deepEqual(await readdir(workspaceRoot), []);
+      }
+    });
+  }
+
   it("reads tracked route names and long tree paths without accepting them as write policies", async () => {
     const root = await createTempDir("tree-paths");
     try {

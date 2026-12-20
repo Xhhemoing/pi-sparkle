@@ -10,6 +10,7 @@ import type { ConversationRecoveryOptions, ReadonlyConversationSession } from ".
 import type { ConversationSession, ConversationSessionOptions } from "../../src/conversation/session.js";
 import type { CoreNativeSession } from "../../src/native/core-session.js";
 import type { TaskSpecSession } from "../../src/development/task-session.js";
+import type { OwnerHost } from "../../src/long-task/goal/owner-host.js";
 
 /**
  * Session-scoped issued-candidate handles. The apply tool never accepts a
@@ -27,6 +28,8 @@ interface IssuedCandidateHandle {
 }
 
 export interface SparkleExtensionOptions {
+  /** Only a trusted interactive host can install this capability. */
+  readonly owner?: OwnerHost;
   /** Synchronous trusted host selection; never populated from model tool parameters. */
   readonly approvedResources?: ApprovedResourcesProvider;
   /** Trusted command storage paths; never model-supplied TaskSpec fields. */
@@ -342,6 +345,24 @@ function initializeSparkleExtension(pi: ExtensionAPI, options: SparkleExtensionO
       } catch (error) {
         if (ctx.hasUI) ctx.ui.notify(`Candidate disposal refused: ${error instanceof Error ? error.message : String(error)}`, "error");
       }
+    }
+  });
+  const owner = options.owner;
+  if (owner) pi.registerCommand("sparkle-owner", {
+    description: "本人确认任务、记录试用或查看交货决定",
+    handler: async (args, ctx) => {
+      if (closed || !ctx.hasUI) return;
+      if (args.trim()) {
+        ctx.ui.notify("请直接使用 /sparkle-owner，不接受文件、身份或决定参数。", "warning");
+        return;
+      }
+      const signal = ctx.signal ? AbortSignal.any([ctx.signal, abort.signal]) : abort.signal;
+      const operation = owner.review(ctx.ui, signal);
+      pending.add(operation);
+      try { await operation; }
+      catch {
+        if (!signal.aborted) ctx.ui.notify("身份、任务或验收材料无法核实。请重新打开并查回记录。", "error");
+      } finally { pending.delete(operation); }
     }
   });
   let deliveryPanel: { close(): void } | undefined;

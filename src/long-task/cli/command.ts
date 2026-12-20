@@ -40,9 +40,9 @@ async function readJson(path: string): Promise<unknown> {
   return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(await readBytes(path)));
 }
 
-async function readSample(path: string) {
+export async function readTrialSample(path: string) {
   try {
-    const bytes = await readBytes(join(dirname(path), "sample.csv"));
+    const bytes = await readBytes(path);
     return { byteLength: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") };
   } catch { return undefined; }
 }
@@ -113,7 +113,7 @@ export async function deliveryCommand(args: readonly string[], io: DeliveryIO): 
     const data = await readJson(path);
     const ledger = paths.get("--ledger");
     const trial = paths.get("--trial");
-    const sample = !progress && fields(data).snapshot ? await readSample(path) : undefined;
+    const sample = !progress && fields(data).snapshot ? await readTrialSample(join(dirname(path), "sample.csv")) : undefined;
     input = "试用记录";
     const response = trial ? await readJson(trial) : undefined;
     input = "账本导出";

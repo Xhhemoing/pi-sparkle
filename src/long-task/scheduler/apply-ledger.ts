@@ -83,8 +83,10 @@ export function readApplyHead(record: ActionRecord, binding: ApplyBinding, field
 
 export async function applyGoalCandidate(
   ledger: ActionLedger, integrator: GoalIntegratorPort, binding: ApplyBinding,
-  request: Omit<GoalApplyRequest, "actionId" | "idempotencyKey" | "onPrepared">, signal?: AbortSignal
+  request: Omit<GoalApplyRequest, "actionId" | "idempotencyKey" | "onPrepared">, signal?: AbortSignal,
+  deadlineElapsed?: () => boolean
 ): Promise<ApplyOutcome> {
+  const stopped = () => signal?.aborted === true || deadlineElapsed?.() === true;
   const idempotencyKey = goalApplyIdempotencyKey(binding.goalId, binding.goalVersion, binding.itemId, binding.attemptId);
   let claim = await ledger.admit({ idempotencyKey, kind: "candidate-apply", input: binding }, (record) => {
     const input = readObject(record.inputCanonicalJson);
@@ -101,13 +103,14 @@ export async function applyGoalCandidate(
   }
 
   try {
-    if (signal?.aborted === true) {
-      const reason = "Goal apply cancelled before preparation";
+    if (stopped()) {
+      const reason = signal?.aborted ? "Goal apply cancelled before preparation" : "Goal deadline elapsed before preparation";
       await ledger.fail(claim, { evidence: applyEvidence(reason, binding), result: { ...audit, reason } });
       return { status: "refused", reason };
     }
     const receipt = await integrator.applyToGoal({ ...request, idempotencyKey, actionId: claim.actionId,
       onPrepared: async (prepared) => {
+        if (stopped()) throw new Error("Goal apply stopped before preparation");
         if (!open || checkpoint !== undefined || prepared.actionId !== claim.actionId || prepared.idempotencyKey !== idempotencyKey ||
             prepared.candidatePath !== request.candidatePath || prepared.candidateWriteActionId !== audit.candidateWriteActionId ||
             (prepared.plannedNewHead !== undefined && !nonempty(prepared.plannedNewHead)) ||
@@ -117,6 +120,7 @@ export async function applyGoalCandidate(
         checkpoint = (async () => {
           claim = await ledger.checkpoint(claim, { evidence: applyEvidence("Goal apply prepared before Git mutation", binding),
             result: { ...audit, ...(prepared.plannedNewHead === undefined ? {} : { plannedNewHead: prepared.plannedNewHead }) } });
+          if (stopped()) throw new Error("Goal apply stopped during preparation");
           plannedNewHead = prepared.plannedNewHead;
         })();
         await checkpoint;
