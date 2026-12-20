@@ -575,6 +575,34 @@ describe("Module C: IsolatedWorkerPod & CSV Demo Fake Worker", () => {
     }
   });
 
+  it("uses the requested Git commit even at HEAD and refuses unresolved bases before dispatch", async () => {
+    const root = await createTempDir("committed-base");
+    try {
+      const repoPath = path.join(root, "repo");
+      const { initialHead } = await createCsvDemoFixtureRepo(repoPath);
+      const file = "src/export/csv.mjs";
+      const expected = execFileSync("git", ["-C", repoPath, "show", initialHead + ":" + file], { encoding: "utf8" });
+      await writeFile(path.join(repoPath, file), "local edits");
+      await writeFile(path.join(repoPath, "local.txt"), "not committed");
+      const seen: string[] = [];
+      const pod = new IsolatedWorkerPod(async ({ workspacePath }) => {
+        seen.push(await readFile(path.join(workspacePath, file), "utf8"));
+        assert.equal(existsSync(path.join(workspacePath, "local.txt")), false);
+        return { reportSummary: "inspected", cost: { state: "known", micros: 0 } };
+      }, { workspaceRoot: path.join(root, "workspaces") });
+      const input = makeRunInput({ repoPath, baseHead: initialHead, kind: "research", allowedWritePaths: [] });
+      const result = await pod.runWorker(input);
+      assert.deepEqual(seen, [expected]);
+      assert.equal(result.status, "done");
+      await assert.rejects(pod.runWorker({ ...input, baseHead: "missing-base" }), /valid git commit/);
+      assert.equal(seen.length, 1);
+      assert.deepEqual(await readdir(path.join(root, "workspaces")), []);
+      assert.equal(await readFile(path.join(repoPath, file), "utf8"), "local edits");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("cancellation cannot settle a handler still running after the grace period", async () => {
     const tempRoot = await createTempDir("cancel-pending");
     const controller = new AbortController();

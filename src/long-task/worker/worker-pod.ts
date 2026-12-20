@@ -266,29 +266,18 @@ export function computeCandidateSignature(entries: readonly CandidateFileDiffEnt
   return `cand_${primary}_${secondary}`;
 }
 
-function resolveDistinctGitCommitTree(repoRoot: string, baseHead: string): string | null {
-  if (baseHead.startsWith("-") || !existsSync(path.join(repoRoot, ".git"))) {
-    return null;
-  }
+function resolveGitCommit(repoRoot: string, baseHead: string): string | null {
+  if (!existsSync(path.join(repoRoot, ".git"))) return null;
+  // HEAD can have local edits. Only a non-Git source may use the working files.
   try {
-    const targetSha = execFileSync("git", ["-C", repoRoot, "rev-parse", "--verify", `${baseHead}^{commit}`], {
+    return execFileSync("git", ["-C", repoRoot, "rev-parse", "--verify", "--end-of-options", `${baseHead}^{commit}`], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
       windowsHide: true,
       timeout: 5_000
     }).trim();
-    const headSha = execFileSync("git", ["-C", repoRoot, "rev-parse", "--verify", "HEAD^{commit}"], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-      windowsHide: true,
-      timeout: 5_000
-    }).trim();
-    if (targetSha.length > 0 && targetSha !== headSha) {
-      return targetSha;
-    }
-    return null;
   } catch {
-    return null;
+    throw new DomainValidationError("worker pod: baseHead must resolve to a valid git commit");
   }
 }
 
@@ -588,10 +577,10 @@ export class IsolatedWorkerPod implements WorkerPodPort {
 
     let baseline: WorkspaceSnapshot;
     try {
-      const distinctCommitSha = resolveDistinctGitCommitTree(resolvedRepoPath, input.baseHead);
+      const commitSha = resolveGitCommit(resolvedRepoPath, input.baseHead);
       baseline =
-        distinctCommitSha !== null
-          ? await materializeFromGitCommit(resolvedRepoPath, distinctCommitSha, workspacePath, maxFiles, maxBytes)
+        commitSha !== null
+          ? await materializeFromGitCommit(resolvedRepoPath, commitSha, workspacePath, maxFiles, maxBytes)
           : await copySourceTreeSkippingGitAndSymlinks(resolvedRepoPath, workspacePath, maxFiles, maxBytes);
     } catch (error) {
       await safeRemoveWorkspace(workspacePath);
